@@ -1,6 +1,6 @@
 .RECIPEPREFIX := >
 TARGET  := roroblox
-CC      := arm-none-eabi-gcc
+CC      := $(DEVKITARM)/bin/arm-none-eabi-gcc
 CALICO  := $(DEVKITPRO)/calico
 LIBNDS  := $(DEVKITPRO)/libnds
 ARM7    := $(firstword $(wildcard $(CALICO)/bin/ds7_maine.elf $(LIBNDS)/default.elf))
