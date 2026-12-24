@@ -10,6 +10,12 @@ jobs:
       - uses: actions/checkout@v4
       - name: Install NDS libraries
         run: dkp-pacman -Sy --noconfirm nds-dev || true
+      - name: Get Lua scripting engine
+        run: |
+          (curl -fsSL https://github.com/lua/lua/archive/refs/tags/v5.4.7.tar.gz || wget -qO- https://github.com/lua/lua/archive/refs/tags/v5.4.7.tar.gz) | tar xz
+          mv lua-5.4.7 lua
+      - name: Make icon
+        run: base64 -d icon.b64 > icon.bmp
       - name: Build
         run: make
       - uses: actions/upload-artifact@v4
