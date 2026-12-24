@@ -1,10 +1,10 @@
-// Roroblox DSi v2 - tiny Roblox-like place player for Nintendo DS/DSi (libnds + Lua)
-// Put your places in  /Roroblox/  on the SD card (.rbxlx recommended, .rbxl XML ok).
+// Roroblox DSi v3 - a Roblox-2007-style place player for Nintendo DS/DSi (libnds + Lua)
+// Put your places in /Roroblox/ on the SD card (.rbxlx / XML .rbxl).
 //
 // Splash : touch the screen or press A
-// Menu   : UP/DOWN or tap a game, A / tap again = play, SELECT = rescan folder
-// Game   : D-PAD move, A jump, drag stylus on bottom screen = camera,
-//          L/R rotate camera, SELECT respawn, START back to menu
+// Menu   : tap a game / UP-DOWN, A or PLAY to start, SELECT = refresh list
+// Game   : D-PAD move, A jump, drag the pad on the bottom screen = camera,
+//          L/R turn camera, X/Y zoom, SELECT respawn, START = menu
 #include <nds.h>
 #include <fat.h>
 #include <dirent.h>
@@ -19,37 +19,53 @@
 #include "lualib.h"
 
 #define S        0.25f      // 1 stud = 0.25 GL units
-#define MAXP     800        // max parts kept in memory
-#define MAXF     64         // max places listed in the menu
-#define MAXS     12         // max scripts
-#define MAXSRC   6000       // max bytes per script
+#define MAXP     800
+#define MAXF     64
+#define MAXS     24
+#define MAXSRC   8000
 #define MAXLOG   9
-#define MAXDRAW  170        // DS limit ~6144 vertices per frame
-#define WIN      7.5f       // GL vertex range is +-8, so big parts get clipped to a window
+#define MAXDRAW  150        // DS limit ~6144 vertices per frame
+#define WIN      7.5f       // GL vertex range is +-8, so big parts are clipped to a window
 #define MAXREAD  (1536*1024)
+#define MAXFX    16
+#define MAXPT    56
+
+enum { SH_BLOCK = 0, SH_BALL = 1, SH_CYL = 2, SH_WEDGE = 3 };
 
 typedef struct {
-    float x, y, z, hx, hy, hz, trans;
-    u16 col; u8 solid, vis, listen, touching;
+    float x, y, z, hx, hy, hz;        // center + world half extents (AABB)
+    float lhx, lhy, lhz;              // local half sizes
+    float trans, vy, rs, rc;
+    float rot[9];
+    u16 col;
+    u8 shape, solid, vis, listen, touching, stud, rotated, yawonly, anchored, asleep, seat;
     char name[24];
 } Part;
 typedef struct { char *src; int part; } Script;
+typedef struct { int part, kind; } Emitter;
+typedef struct { float x, y, z, vx, vy, vz; short life; u16 col; float size; } Particle;
 
 static Part parts[MAXP];
 static int  nparts;
 static Script scripts[MAXS];
 static int  nscripts;
+static Emitter emit[MAXFX];
+static int  nemit;
+static Particle pts[MAXPT];
 static char files[MAXF][64];
+static int  fkb[MAXF];
 static int  nfiles;
 static char logbuf[MAXLOG][32];
 static int  nlog;
 static float spawnX = 0, spawnY = 5 * S, spawnZ = 0;
 static char placeName[64];
+static int  skyR = 12, skyG = 22, skyB = 31, ambient = 16;
+static char msgText[80];
+static int  msgKind, msgTimer;
 
-// player state (globals so Lua can reach it)
 static float px, py, pz, vy;
 static float plHealth = 100, plWalk = 16, plJump = 50;
-static int   needRespawn;
+static int   needRespawn, sitting, seatCool;
 static int   nearIdx[160], nnear;
 
 static void addLog(const char *m) {
@@ -69,31 +85,375 @@ static void addLogWrap(const char *m) {
 // ------------------------------------------------------------ icon data ----
 static const u8  ICON_PIX[512] = { 255,0,0,0,0,0,0,0,0,0,0,0,0,0,0,255,240,0,0,0,0,0,0,0,0,0,0,0,0,0,0,15,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,128,0,0,0,0,0,0,0,153,153,153,153,153,153,153,136,40,137,153,153,153,153,153,153,153,153,153,153,153,153,136,34,34,40,137,153,153,153,153,153,153,153,153,153,153,136,34,40,136,34,40,137,153,153,153,153,0,0,0,0,136,34,40,133,85,136,34,40,128,0,0,0,0,0,0,136,34,40,133,85,85,85,136,34,40,128,0,0,0,0,8,34,34,34,136,85,85,88,130,34,34,40,0,0,0,0,8,136,34,34,34,136,88,130,34,34,40,136,0,0,0,0,8,51,136,34,34,34,130,34,34,40,132,72,0,0,153,153,152,51,51,136,34,34,34,34,40,132,68,72,153,153,153,153,152,51,163,51,136,34,34,40,132,68,68,72,153,153,153,153,152,51,58,51,51,136,40,132,68,68,68,72,153,153,0,0,8,51,51,163,51,51,132,68,68,68,68,72,0,0,0,0,8,51,51,51,51,51,132,68,68,68,68,72,0,0,0,0,8,51,51,51,51,51,132,68,68,68,68,72,0,0,0,0,8,51,51,51,51,51,132,68,68,68,68,72,0,0,0,0,8,51,51,51,51,51,132,68,68,68,68,72,0,0,153,153,152,51,51,51,51,51,132,68,68,68,68,72,153,153,153,153,152,51,51,51,51,51,132,68,68,68,68,72,153,153,153,153,152,51,51,51,51,51,132,68,68,68,68,72,153,153,0,0,0,136,51,51,51,51,132,68,68,68,72,128,0,0,0,0,0,0,136,51,51,51,132,68,68,72,128,0,0,0,0,0,0,0,0,136,51,51,132,68,72,128,0,0,0,0,0,0,0,0,0,0,136,51,132,72,128,0,0,0,0,0,0,0,0,0,0,0,0,136,136,128,0,0,0,0,0,0,153,153,153,153,153,153,153,153,137,153,153,153,153,153,153,153,249,153,153,153,153,153,153,153,153,153,153,153,153,153,153,159,255,153,153,153,153,153,153,153,153,153,153,153,153,153,153,255 };
 static const u16 ICON_PAL[16]  = { 0x1841,0x7FFF,0x31FF,0x18DA,0x1471,0x235F,0x3327,0x7E08,0x0C21,0x34A3,0x4ABF,0x7F37,0x3D6B,0x67FF,0x5D45,0x0000 };
-static u16 texbuf[1024];
-static int texId;
 
-static void initTexture(void) {
+static const char *entryName(int i) { return i == 0 ? "Demo World" : files[i - 1]; }
+static int entryKB(int i) { return i == 0 ? 0 : fkb[i - 1]; }
+
+// ======================= software UI for the bottom screen =======================
+static const u8 FONT[128][8] = {
+{0,0,0,0,0,0,0,0},
+{0,0,0,0,0,0,0,0},
+{0,0,0,0,0,0,0,0},
+{0,0,0,0,0,0,0,0},
+{0,0,0,0,0,0,0,0},
+{0,0,0,0,0,0,0,0},
+{0,0,0,0,0,0,0,0},
+{0,0,0,0,0,0,0,0},
+{0,0,0,0,0,0,0,0},
+{0,0,0,0,0,0,0,0},
+{0,0,0,0,0,0,0,0},
+{0,0,0,0,0,0,0,0},
+{0,0,0,0,0,0,0,0},
+{0,0,0,0,0,0,0,0},
+{0,0,0,0,0,0,0,0},
+{0,0,0,0,0,0,0,0},
+{0,0,0,0,0,0,0,0},
+{0,0,0,0,0,0,0,0},
+{0,0,0,0,0,0,0,0},
+{0,0,0,0,0,0,0,0},
+{0,0,0,0,0,0,0,0},
+{0,0,0,0,0,0,0,0},
+{0,0,0,0,0,0,0,0},
+{0,0,0,0,0,0,0,0},
+{0,0,0,0,0,0,0,0},
+{0,0,0,0,0,0,0,0},
+{0,0,0,0,0,0,0,0},
+{0,0,0,0,0,0,0,0},
+{0,0,0,0,0,0,0,0},
+{0,0,0,0,0,0,0,0},
+{0,0,0,0,0,0,0,0},
+{0,0,0,0,0,0,0,0},
+{0,0,0,0,0,0,0,0},
+{24,60,60,24,24,0,24,0},
+{54,54,0,0,0,0,0,0},
+{54,54,127,54,127,54,54,0},
+{12,62,3,30,48,31,12,0},
+{0,99,51,24,12,102,99,0},
+{28,54,28,110,59,51,110,0},
+{6,6,3,0,0,0,0,0},
+{24,12,6,6,6,12,24,0},
+{6,12,24,24,24,12,6,0},
+{0,102,60,255,60,102,0,0},
+{0,12,12,63,12,12,0,0},
+{0,0,0,0,0,12,12,6},
+{0,0,0,63,0,0,0,0},
+{0,0,0,0,0,12,12,0},
+{96,48,24,12,6,3,1,0},
+{62,99,115,123,111,103,62,0},
+{12,14,12,12,12,12,63,0},
+{30,51,48,28,6,51,63,0},
+{30,51,48,28,48,51,30,0},
+{56,60,54,51,127,48,120,0},
+{63,3,31,48,48,51,30,0},
+{28,6,3,31,51,51,30,0},
+{63,51,48,24,12,12,12,0},
+{30,51,51,30,51,51,30,0},
+{30,51,51,62,48,24,14,0},
+{0,12,12,0,0,12,12,0},
+{0,12,12,0,0,12,12,6},
+{24,12,6,3,6,12,24,0},
+{0,0,63,0,0,63,0,0},
+{6,12,24,48,24,12,6,0},
+{30,51,48,24,12,0,12,0},
+{62,99,123,123,123,3,30,0},
+{12,30,51,51,63,51,51,0},
+{63,102,102,62,102,102,63,0},
+{60,102,3,3,3,102,60,0},
+{31,54,102,102,102,54,31,0},
+{127,70,22,30,22,70,127,0},
+{127,70,22,30,22,6,15,0},
+{60,102,3,3,115,102,124,0},
+{51,51,51,63,51,51,51,0},
+{30,12,12,12,12,12,30,0},
+{120,48,48,48,51,51,30,0},
+{103,102,54,30,54,102,103,0},
+{15,6,6,6,70,102,127,0},
+{99,119,127,127,107,99,99,0},
+{99,103,111,123,115,99,99,0},
+{28,54,99,99,99,54,28,0},
+{63,102,102,62,6,6,15,0},
+{30,51,51,51,59,30,56,0},
+{63,102,102,62,54,102,103,0},
+{30,51,7,14,56,51,30,0},
+{63,45,12,12,12,12,30,0},
+{51,51,51,51,51,51,63,0},
+{51,51,51,51,51,30,12,0},
+{99,99,99,107,127,119,99,0},
+{99,99,54,28,28,54,99,0},
+{51,51,51,30,12,12,30,0},
+{127,99,49,24,76,102,127,0},
+{30,6,6,6,6,6,30,0},
+{3,6,12,24,48,96,64,0},
+{30,24,24,24,24,24,30,0},
+{8,28,54,99,0,0,0,0},
+{0,0,0,0,0,0,0,255},
+{12,12,24,0,0,0,0,0},
+{0,0,30,48,62,51,110,0},
+{7,6,6,62,102,102,59,0},
+{0,0,30,51,3,51,30,0},
+{56,48,48,62,51,51,110,0},
+{0,0,30,51,63,3,30,0},
+{28,54,6,15,6,6,15,0},
+{0,0,110,51,51,62,48,31},
+{7,6,54,110,102,102,103,0},
+{12,0,14,12,12,12,30,0},
+{48,0,48,48,48,51,51,30},
+{7,6,102,54,30,54,103,0},
+{14,12,12,12,12,12,30,0},
+{0,0,51,127,127,107,99,0},
+{0,0,31,51,51,51,51,0},
+{0,0,30,51,51,51,30,0},
+{0,0,59,102,102,62,6,15},
+{0,0,110,51,51,62,48,120},
+{0,0,59,110,102,6,15,0},
+{0,0,62,3,30,48,31,0},
+{8,12,62,12,12,44,24,0},
+{0,0,51,51,51,51,110,0},
+{0,0,51,51,51,30,12,0},
+{0,0,99,107,127,127,54,0},
+{0,0,99,54,28,54,99,0},
+{0,0,51,51,51,62,48,31},
+{0,0,63,25,12,38,63,0},
+{56,12,12,7,12,12,56,0},
+{24,24,24,0,24,24,24,0},
+{7,12,12,56,12,12,7,0},
+{110,59,0,0,0,0,0,0},
+{0,0,0,0,0,0,0,0}
+};
+static u16 sbuf[256 * 192];
+#define C16(r, g, b) ((u16)(RGB15((r) >> 3, (g) >> 3, (b) >> 3) | 0x8000))
+static const u16 WHITE16 = 0xFFFF;
+
+static void sRect(int x, int y, int w, int h, u16 c) {
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > 256) w = 256 - x;
+    if (y + h > 192) h = 192 - y;
+    if (w <= 0 || h <= 0) return;
+    for (int j = y; j < y + h; j++) { u16 *p = &sbuf[j * 256 + x]; for (int i = 0; i < w; i++) p[i] = c; }
+}
+static void sPix(int x, int y, u16 c) { if ((unsigned)x < 256 && (unsigned)y < 192) sbuf[y * 256 + x] = c; }
+static void sRRect(int x, int y, int w, int h, u16 c) { sRect(x + 1, y, w - 2, h, c); sRect(x, y + 1, w, h - 2, c); }
+static void sGrad(int x, int y, int w, int h, int r1, int g1, int b1, int r2, int g2, int b2) {
+    for (int j = 0; j < h; j++) {
+        int t = h > 1 ? j * 255 / (h - 1) : 0;
+        sRect(x, y + j, w, 1, C16(r1 + (r2 - r1) * t / 255, g1 + (g2 - g1) * t / 255, b1 + (b2 - b1) * t / 255));
+    }
+}
+static void sChar(int x, int y, int ch, u16 col, int sc) {
+    const u8 *g = FONT[ch & 127];
+    for (int r = 0; r < 8; r++) {
+        u8 b = g[r]; if (!b) continue;
+        for (int c = 0; c < 8; c++)
+            if (b & (1 << c)) { if (sc == 1) sPix(x + c, y + r, col); else sRect(x + c * sc, y + r * sc, sc, sc, col); }
+    }
+}
+static void sText(int x, int y, const char *s, u16 col, int sc) { for (; *s; s++, x += 8 * sc) sChar(x, y, *s, col, sc); }
+static void sTextS(int x, int y, const char *s, u16 col, u16 sh, int sc) { sText(x + sc, y + sc, s, sh, sc); sText(x, y, s, col, sc); }
+static int sTextW(const char *s, int sc) { return (int)strlen(s) * 8 * sc; }
+static void sTextC(int cx, int y, const char *s, u16 col, u16 sh, int sc) { sTextS(cx - sTextW(s, sc) / 2, y, s, col, sh, sc); }
+static void sIcon(int x, int y, int size) {   // size 32 or 16 (nearest)
+    int step = size == 32 ? 1 : 2;
+    for (int j = 0; j < size; j++)
+        for (int i = 0; i < size; i++) {
+            int k = (j * step) * 32 + i * step;
+            u8 b = ICON_PIX[k >> 1];
+            int ix = (k & 1) ? (b & 15) : (b >> 4);
+            if (ix == 15) continue;
+            sPix(x + i, y + j, ICON_PAL[ix] | 0x8000);
+        }
+}
+static void sBtn(int x, int y, int w, int h, const char *label, int kind) {
+    int t[3], b[3], bd[3];
+    if (kind == 1) { int a[] = {130, 205, 70}, c[] = {55, 145, 30}, d[] = {35, 95, 20}; memcpy(t, a, 12); memcpy(b, c, 12); memcpy(bd, d, 12); }
+    else if (kind == 0) { int a[] = {105, 170, 240}, c[] = {40, 100, 190}, d[] = {25, 65, 130}; memcpy(t, a, 12); memcpy(b, c, 12); memcpy(bd, d, 12); }
+    else { int a[] = {215, 220, 230}, c[] = {150, 158, 175}, d[] = {95, 100, 120}; memcpy(t, a, 12); memcpy(b, c, 12); memcpy(bd, d, 12); }
+    sRRect(x, y, w, h, C16(bd[0], bd[1], bd[2]));
+    sGrad(x + 1, y + 1, w - 2, h / 2, t[0], t[1], t[2], (t[0] + b[0]) / 2, (t[1] + b[1]) / 2, (t[2] + b[2]) / 2);
+    sGrad(x + 1, y + 1 + h / 2, w - 2, h - 2 - h / 2, b[0] - 8, b[1] - 8, b[2] - 8, b[0], b[1], b[2]);
+    sTextC(x + w / 2, y + (h - 8) / 2, label, WHITE16, kind == 2 ? C16(70, 75, 95) : C16(20, 40, 20), 1);
+}
+
+static u16 hashColor16(const char *s) {
+    unsigned h = 5381;
+    while (*s) h = h * 33 + (unsigned char)*s++;
+    return RGB15(7 + (h & 15), 7 + ((h >> 4) & 15), 7 + ((h >> 8) & 15));
+}
+static u16 up16(u16 c) { return C16(((c & 31) << 3), (((c >> 5) & 31) << 3), (((c >> 10) & 31) << 3)); }
+
+#define MENU_CARD_Y(i) (30 + (i) * 46)
+static int menuFirst(int sel) { return sel < 3 ? 0 : sel - 2; }
+
+static void uiSplash(int blink) {
+    sGrad(0, 0, 256, 192, 18, 44, 104, 70, 130, 200);
+    sIcon(112, 40, 32);
+    sTextC(128, 82, "ROROBLOX", WHITE16, C16(10, 20, 50), 2);
+    sTextC(128, 104, "for Nintendo DSi", C16(200, 225, 255), C16(10, 20, 50), 1);
+    if (blink) {
+        sRRect(28, 128, 200, 30, C16(15, 40, 95));
+        sRRect(30, 130, 196, 26, C16(50, 110, 190));
+        sTextC(128, 135, "Press the screen or A", WHITE16, C16(15, 40, 95), 1);
+        sTextC(128, 146, "to start", WHITE16, C16(15, 40, 95), 1);
+    }
+    sText(6, 182, "v3", C16(170, 200, 235), 1);
+}
+
+static void uiMenu(int sel, int n) {
+    sGrad(0, 0, 256, 192, 238, 245, 252, 188, 211, 238);
+    sGrad(0, 0, 256, 24, 76, 146, 226, 28, 84, 160);
+    sRect(0, 24, 256, 1, C16(14, 48, 100));
+    sIcon(4, 4, 16);
+    sTextS(24, 8, "ROROBLOX", WHITE16, C16(15, 40, 90), 1);
+    sText(168, 8, "My Games", C16(215, 232, 255), 1);
+    int first = menuFirst(sel);
+    for (int i = 0; i < 3; i++) {
+        int e = first + i; if (e >= n) break;
+        int y = MENU_CARD_Y(i), s = (e == sel);
+        sRRect(6, y, 244, 42, s ? C16(255, 190, 30) : C16(150, 172, 205));
+        sRRect(8, y + 2, 240, 38, s ? C16(255, 252, 232) : C16(255, 255, 255));
+        u16 hc = e == 0 ? C16(80, 140, 250) : up16(hashColor16(entryName(e)));
+        sRect(12, y + 5, 32, 32, C16(20, 30, 60));
+        sRect(13, y + 6, 30, 30, hc);
+        sIcon(20, y + 13, 16);
+        char nm[32]; strncpy(nm, entryName(e), 20); nm[20] = 0;
+        char *dot = strrchr(nm, '.'); if (dot && e > 0) *dot = 0;
+        sText(52, y + 9, nm, C16(20, 45, 95), 1); sText(53, y + 9, nm, C16(20, 45, 95), 1);
+        char sub[40];
+        if (e == 0) snprintf(sub, sizeof sub, "Built-in sample place");
+        else snprintf(sub, sizeof sub, "%d KB  place file", entryKB(e));
+        sText(52, y + 23, sub, C16(110, 122, 148), 1);
+        if (s) sBtn(192, y + 8, 50, 26, "PLAY", 1);
+    }
+    if (first > 0) sText(124, 27, "^", C16(40, 90, 170), 1);
+    if (first + 3 < n) sText(124, 168, "v", C16(40, 90, 170), 1);
+    sGrad(0, 176, 256, 16, 60, 66, 82, 34, 38, 50);
+    sText(6, 180, "A:play  SELECT:refresh", C16(225, 232, 245), 1);
+    char pg[16]; snprintf(pg, sizeof pg, "%d/%d", sel + 1, n);
+    sText(250 - sTextW(pg, 1), 180, pg, C16(255, 210, 90), 1);
+}
+
+static void uiGame(int logN) {
+    sGrad(0, 0, 256, 192, 44, 50, 64, 22, 25, 33);
+    sGrad(0, 0, 256, 22, 76, 146, 226, 30, 86, 162);
+    sIcon(4, 3, 16);
+    char nm[32]; strncpy(nm, placeName, 22); nm[22] = 0;
+    char *dot = strrchr(nm, '.'); if (dot) *dot = 0;
+    sTextS(24, 7, nm, WHITE16, C16(15, 40, 90), 1);
+    // health
+    sText(8, 28, "Health", C16(220, 225, 235), 1);
+    int hp = (int)plHealth; if (hp < 0) hp = 0; if (hp > 100) hp = 100;
+    sRect(62, 27, 186, 10, C16(10, 12, 18));
+    sRect(63, 28, 184, 8, C16(50, 54, 66));
+    u16 hc = hp > 60 ? C16(70, 205, 70) : hp > 30 ? C16(235, 205, 40) : C16(230, 60, 50);
+    sRect(63, 28, hp * 184 / 100, 8, hc);
+    // camera pad
+    sRRect(6, 44, 244, 56, C16(14, 16, 22));
+    sRRect(8, 46, 240, 52, C16(38, 70, 120));
+    sGrad(9, 47, 238, 24, 58, 100, 168, 44, 80, 136);
+    sTextC(128, 52, "< CAMERA >", WHITE16, C16(20, 40, 80), 2);
+    sTextC(128, 74, "drag the stylus to look", C16(205, 222, 250), C16(25, 45, 90), 1);
+    char pos[40]; snprintf(pos, sizeof pos, "x %d  y %d  z %d", (int)(px / S), (int)(py / S), (int)(pz / S));
+    sTextC(128, 86, pos, C16(255, 225, 120), C16(25, 45, 90), 1);
+    // output panel
+    sRRect(6, 104, 244, 54, C16(10, 12, 16));
+    sRect(8, 106, 240, 50, C16(22, 25, 32));
+    sText(10, 106, "Output", C16(120, 175, 255), 1);
+    int rows = 5, start = logN > rows ? logN - rows : 0;
+    for (int i = start; i < logN; i++) sText(10, 115 + (i - start) * 8, logbuf[i], C16(215, 225, 235), 1);
+    // buttons
+    sBtn(6, 162, 58, 26, "MENU", 2);
+    sBtn(68, 162, 80, 26, "RESPAWN", 0);
+    sBtn(152, 162, 46, 26, "ZOOM-", 2);
+    sBtn(202, 162, 48, 26, "ZOOM+", 2);
+}
+
+
+// -------------------------------------------------------------- textures ----
+static u16 tex_icon[1024], tex_stud[256], tex_face[1024];
+static int texIcon, texStud, texFace;
+
+static void initTextures(void) {
     vramSetBankA(VRAM_A_TEXTURE);
     for (int i = 0; i < 1024; i++) {
         u8 b = ICON_PIX[i >> 1];
         int ix = (i & 1) ? (b & 15) : (b >> 4);
-        texbuf[i] = ICON_PAL[ix] | 0x8000;
+        tex_icon[i] = (ix == 15) ? 0 : (ICON_PAL[ix] | 0x8000);
     }
-    glGenTextures(1, &texId);
-    glBindTexture(0, texId);
-    glTexImage2D(0, 0, GL_RGB, TEXTURE_SIZE_32, TEXTURE_SIZE_32, 0, TEXGEN_TEXCOORD, texbuf);
+    // classic stud tile (grey, tinted by the part color)
+    for (int y = 0; y < 16; y++)
+        for (int x = 0; x < 16; x++) {
+            float dx = x - 7.5f, dy = y - 7.5f, d = dx * dx + dy * dy;
+            int v = 26;
+            if (d < 30.0f) v = 31;
+            if (d < 30.0f && d > 17.0f) v = 21;
+            tex_stud[y * 16 + x] = RGB15(v, v, v) | 0x8000;
+        }
+    // smiley face
+    for (int i = 0; i < 1024; i++) tex_face[i] = RGB15(31, 27, 6) | 0x8000;
+    for (int y = 9; y <= 14; y++) for (int x = 10; x <= 11; x++) { tex_face[y * 32 + x] = RGB15(2, 2, 2) | 0x8000; tex_face[y * 32 + x + 10] = RGB15(2, 2, 2) | 0x8000; }
+    for (int x = 8; x <= 23; x++) {
+        float d = (x - 15.5f) / 8.0f;
+        int y = (int)(18 + 5 * (1 - d * d));
+        tex_face[y * 32 + x] = RGB15(2, 2, 2) | 0x8000;
+        tex_face[(y + 1) * 32 + x] = RGB15(2, 2, 2) | 0x8000;
+    }
+    tex_face[17 * 32 + 8] = tex_face[17 * 32 + 23] = RGB15(2, 2, 2) | 0x8000;
+    glGenTextures(1, &texIcon);  glBindTexture(0, texIcon);
+    glTexImage2D(0, 0, GL_RGB, TEXTURE_SIZE_32, TEXTURE_SIZE_32, 0, TEXGEN_TEXCOORD, tex_icon);
+    glGenTextures(1, &texStud);  glBindTexture(0, texStud);
+    glTexImage2D(0, 0, GL_RGB, TEXTURE_SIZE_16, TEXTURE_SIZE_16, 0, TEXGEN_TEXCOORD | GL_TEXTURE_WRAP_S | GL_TEXTURE_WRAP_T, tex_stud);
+    glGenTextures(1, &texFace);  glBindTexture(0, texFace);
+    glTexImage2D(0, 0, GL_RGB, TEXTURE_SIZE_32, TEXTURE_SIZE_32, 0, TEXGEN_TEXCOORD, tex_face);
     glBindTexture(0, 0);
 }
 
 // ---------------------------------------------------------------- world ----
+static const struct { u16 id; u8 r, g, b; } BRICK[] = {
+    {1,242,243,243},{5,215,197,154},{9,232,186,200},{11,128,187,219},{18,204,142,105},{21,196,40,28},{23,13,105,172},
+    {24,245,205,48},{26,27,42,53},{28,40,127,71},{37,75,151,75},{38,160,95,53},{45,180,210,228},{101,218,134,122},
+    {102,110,153,202},{104,107,50,124},{105,226,155,64},{106,218,133,65},{119,164,189,71},{125,234,184,146},
+    {135,116,134,157},{141,39,70,45},{151,120,144,130},{192,105,64,40},{194,163,162,165},{199,99,95,98},
+    {217,124,92,70},{226,253,234,140},{268,52,43,117},{1001,248,248,248},{1002,205,205,205},{1003,17,17,17},
+    {1004,255,0,0},{1005,255,175,0},{1006,180,128,255},{1007,163,75,75},{1008,193,190,66},{1009,255,255,0},
+    {1010,0,0,255},{1011,0,32,96},{1012,33,84,185},{1013,4,175,236},{1014,170,85,0},{1015,170,0,170},
+    {1016,255,102,204},{1017,255,175,0},{1018,18,238,212},{1019,0,255,255},{1020,0,255,0},{1021,58,125,21},
+    {1022,127,142,100},{1023,140,91,159},{1024,175,221,255},{1025,255,201,201},{1026,177,167,255},
+    {1027,159,243,233},{1028,204,255,204},{1029,255,255,204},{1030,255,204,153},{1031,98,37,209},{1032,255,0,191},
+};
+static int brickColor(int id, u16 *out) {
+    for (unsigned i = 0; i < sizeof BRICK / sizeof BRICK[0]; i++)
+        if (BRICK[i].id == id) { *out = RGB15(BRICK[i].r >> 3, BRICK[i].g >> 3, BRICK[i].b >> 3); return 1; }
+    return 0;
+}
+
+static void partFinalize(Part *p) {
+    const float *r = p->rot;
+    float a[9]; for (int i = 0; i < 9; i++) a[i] = fabsf(r[i]);
+    p->hx = a[0] * p->lhx + a[1] * p->lhy + a[2] * p->lhz;
+    p->hy = a[3] * p->lhx + a[4] * p->lhy + a[5] * p->lhz;
+    p->hz = a[6] * p->lhx + a[7] * p->lhy + a[8] * p->lhz;
+    int perm = 1;
+    for (int row = 0; row < 3; row++) {
+        int big = 0, clean = 1;
+        for (int c = 0; c < 3; c++) { float v = a[row * 3 + c]; if (v > 0.99f) big++; else if (v > 0.05f) clean = 0; }
+        if (big != 1 || !clean) perm = 0;
+    }
+    int ident = r[0] > 0.99f && r[4] > 0.99f && r[8] > 0.99f;
+    p->rotated = ident ? 0 : ((perm && (p->shape == SH_BLOCK || p->shape == SH_BALL)) ? 0 : 1);
+    p->yawonly = fabsf(r[4]) > 0.99f;
+    p->rs = r[2]; p->rc = r[0];
+}
+
 static int addPart(float x, float y, float z, float sx, float sy, float sz, u16 col) {
     if (nparts >= MAXP) return -1;
     Part *p = &parts[nparts];
     memset(p, 0, sizeof *p);
     p->x = x * S; p->y = y * S; p->z = z * S;
-    p->hx = sx * S * 0.5f; p->hy = sy * S * 0.5f; p->hz = sz * S * 0.5f;
-    p->col = col; p->solid = 1; p->vis = 1;
+    p->lhx = sx * S * 0.5f; p->lhy = sy * S * 0.5f; p->lhz = sz * S * 0.5f;
+    p->rot[0] = p->rot[4] = p->rot[8] = 1;
+    p->col = col; p->solid = 1; p->vis = 1; p->anchored = 1; p->stud = 1;
     strcpy(p->name, "Part");
+    partFinalize(p);
     return nparts++;
 }
 
@@ -102,17 +462,30 @@ static void freeScripts(void) {
     nscripts = 0;
 }
 
+static void setTime(float h) {
+    float d = sinf((h - 6.0f) * 0.2618f); if (d < 0) d = 0;
+    float dusk = (d > 0 && d < 0.4f) ? (0.4f - d) / 0.4f : 0;
+    int r = (int)(1 + 11 * d + 16 * dusk), g = (int)(2 + 20 * d + 6 * dusk), b = (int)(8 + 23 * d);
+    skyR = r > 31 ? 31 : r; skyG = g > 31 ? 31 : g; skyB = b > 31 ? 31 : b;
+    ambient = (int)(7 + 9 * d);
+}
+
 static void defaultWorld(void) {
-    nparts = 0;
+    nparts = 0; nemit = 0;
     int b = addPart(0, -2, 0, 512, 4, 512, RGB15(10, 20, 8)); if (b >= 0) strcpy(parts[b].name, "Baseplate");
-    for (int i = 0; i < 8; i++)
-        addPart(14 + i * 4, 1 + i * 2, 0, 4, 2 + i * 4, 8, RGB15(20 - i, 8 + i * 2, 25));
+    for (int i = 0; i < 8; i++) addPart(14 + i * 4, 1 + i * 2, 0, 4, 2 + i * 4, 8, RGB15(20 - i, 8 + i * 2, 25));
     addPart(-20, 3, 10, 10, 6, 10, RGB15(31, 12, 6));
     addPart(-20, 9, 10, 4, 6, 4, RGB15(31, 25, 4));
     int l = addPart(0, 0.5f, -14, 12, 1, 6, RGB15(31, 4, 2));
-    if (l >= 0) strcpy(parts[l].name, "Lava");
+    if (l >= 0) { strcpy(parts[l].name, "Lava"); parts[l].stud = 0; }
+    int ba = addPart(-9, 3, -8, 6, 6, 6, RGB15(5, 20, 31)); if (ba >= 0) parts[ba].shape = SH_BALL;
+    int cy = addPart(8, 3, -8, 5, 6, 5, RGB15(31, 25, 4)); if (cy >= 0) { parts[cy].shape = SH_CYL; partFinalize(&parts[cy]); }
+    int w = addPart(-6, 1.5f, 14, 8, 3, 10, RGB15(25, 12, 25));
+    if (w >= 0) { parts[w].shape = SH_WEDGE; partFinalize(&parts[w]); }
+    int st = addPart(10, 0.5f, 12, 4, 1, 4, RGB15(31, 18, 4)); if (st >= 0) { strcpy(parts[st].name, "Seat"); parts[st].seat = 1; }
+    int fb = addPart(26, 1.5f, -4, 2, 3, 2, RGB15(10, 10, 10)); if (fb >= 0) { strcpy(parts[fb].name, "Torch"); emit[nemit].part = fb; emit[nemit++].kind = 1; }
     spawnX = 0; spawnY = 5 * S; spawnZ = 0;
-    // demo script: lava kills you, color cycles
+    setTime(14);
     if (nscripts < MAXS) {
         const char *d =
             "local lava = workspace.Lava\n"
@@ -120,6 +493,8 @@ static void defaultWorld(void) {
             "  local h = hit.Parent:FindFirstChild('Humanoid')\n"
             "  if h then print('Ouch! lava'); h.Health = 0 end\n"
             "end)\n"
+            "local m = Instance.new('Hint', workspace)\n"
+            "m.Text = 'Welcome to Roroblox! Avoid the lava.'\n"
             "local t = 0\n"
             "while true do\n"
             "  t = t + 1\n"
@@ -147,12 +522,17 @@ static void scanFiles(void) {
     struct dirent *e;
     while ((e = readdir(d)) && nfiles < MAXF) {
         if (e->d_type == DT_DIR) continue;
-        if (isPlace(e->d_name)) { strncpy(files[nfiles], e->d_name, 63); files[nfiles][63] = 0; nfiles++; }
+        if (!isPlace(e->d_name)) continue;
+        strncpy(files[nfiles], e->d_name, 63); files[nfiles][63] = 0;
+        char path[128]; struct stat st;
+        snprintf(path, sizeof path, "/Roroblox/%s", e->d_name);
+        fkb[nfiles] = stat(path, &st) == 0 ? (int)(st.st_size / 1024) : 0;
+        nfiles++;
     }
     closedir(d);
 }
 
-// ---- XML (.rbxlx / text .rbxl) parsing: parts, colors, names, scripts -----
+// ---- XML (.rbxlx / text .rbxl) parsing ------------------------------------
 static const char *findIn(const char *p, const char *end, const char *key) {
     const char *r = strstr(p, key);
     return (r && r < end) ? r : NULL;
@@ -168,6 +548,17 @@ static const char *valOf(const char *it, const char *pe, const char *key) {
     return k ? k + 1 : NULL;
 }
 
+#define ISCLS(x) (!strncmp(cls, x "\"", sizeof(x)))
+static int shapeOfClass(const char *cls, int *seat, int *spawn) {
+    *seat = *spawn = 0;
+    if (ISCLS("Part") || ISCLS("Platform") || ISCLS("FlagStand") || ISCLS("SkateboardPlatform") ||
+        ISCLS("TrussPart") || ISCLS("MeshPart")) return SH_BLOCK;
+    if (ISCLS("SpawnLocation")) { *spawn = 1; return SH_BLOCK; }
+    if (ISCLS("Seat") || ISCLS("VehicleSeat")) { *seat = 1; return SH_BLOCK; }
+    if (ISCLS("WedgePart") || ISCLS("CornerWedgePart")) return SH_WEDGE;
+    return -1;
+}
+
 static void parseXml(const char *buf) {
     const char *p = buf;
     int stack[64], d = 0;
@@ -179,21 +570,16 @@ static void parseXml(const char *buf) {
         const char *cls = it + 13;
         const char *pe = strstr(it, "</Properties>");
         if (!pe) break;
-        int idx = -1;
-        int isPart = !strncmp(cls, "Part\"", 5) || !strncmp(cls, "SpawnLocation\"", 14) ||
-                     !strncmp(cls, "WedgePart\"", 10) || !strncmp(cls, "MeshPart\"", 9) ||
-                     !strncmp(cls, "TrussPart\"", 10) || !strncmp(cls, "CornerWedgePart\"", 16);
-        int isScript = !strncmp(cls, "Script\"", 7) || !strncmp(cls, "LocalScript\"", 12);
-        if (isPart && nparts < MAXP) {
+        int idx = -1, seat, spawn;
+        int shape = shapeOfClass(cls, &seat, &spawn);
+        int par = (d > 0 && d - 1 < 64) ? stack[d - 1] : -1;
+        if (shape >= 0 && nparts < MAXP) {
             const char *s = findIn(it, pe, "name=\"size\"");
             if (!s) s = findIn(it, pe, "name=\"Size\"");
             const char *c = findIn(it, pe, "name=\"CFrame\"");
             if (s && c) {
                 float sx = tagF(s, pe, "<X>"), sy = tagF(s, pe, "<Y>"), sz = tagF(s, pe, "<Z>");
                 float x = tagF(c, pe, "<X>"), y = tagF(c, pe, "<Y>"), z = tagF(c, pe, "<Z>");
-                float r00 = tagF(c, pe, "<R00>"), r01 = tagF(c, pe, "<R01>"), r02 = tagF(c, pe, "<R02>");
-                if (fabsf(r00) < 0.5f && fabsf(r02) > 0.5f) { float t = sx; sx = sz; sz = t; }
-                else if (fabsf(r00) < 0.5f && fabsf(r01) > 0.5f) { float t = sx; sx = sy; sy = t; }
                 u16 col = RGB15(18, 18, 18);
                 const char *k = valOf(it, pe, "name=\"Color3uint8\"");
                 if (k) {
@@ -201,28 +587,40 @@ static void parseXml(const char *buf) {
                     col = RGB15((v >> 19) & 31, (v >> 11) & 31, (v >> 3) & 31);
                 } else {
                     const char *c3 = findIn(it, pe, "<Color3 name=\"Color\"");
+                    const char *bc = valOf(it, pe, "name=\"BrickColor\"");
                     if (c3) {
-                        float r = tagF(c3, pe, "<R>"), g = tagF(c3, pe, "<G>"), b = tagF(c3, pe, "<B>");
-                        col = RGB15((int)(r * 31), (int)(g * 31), (int)(b * 31));
-                    }
+                        col = RGB15((int)(tagF(c3, pe, "<R>") * 31), (int)(tagF(c3, pe, "<G>") * 31), (int)(tagF(c3, pe, "<B>") * 31));
+                    } else if (bc) brickColor(atoi(bc), &col);
                 }
                 int n = addPart(x, y, z, sx, sy, sz, col);
                 if (n >= 0) {
                     Part *q = &parts[n];
+                    const char *sh = valOf(it, pe, "name=\"shape\"");
+                    if (!sh) sh = valOf(it, pe, "name=\"Shape\"");
+                    if (shape == SH_BLOCK && sh) { int v = atoi(sh); q->shape = v == 0 ? SH_BALL : v == 2 ? SH_CYL : SH_BLOCK; }
+                    else q->shape = shape;
+                    // full rotation matrix
+                    const char *r00 = findIn(c, pe, "<R00>");
+                    if (r00) {
+                        static const char *T[9] = {"<R00>", "<R01>", "<R02>", "<R10>", "<R11>", "<R12>", "<R20>", "<R21>", "<R22>"};
+                        for (int i = 0; i < 9; i++) q->rot[i] = tagF(c, pe, T[i]);
+                    }
+                    partFinalize(q);
                     const char *nm = valOf(it, pe, "name=\"Name\"");
                     if (nm) { int i = 0; while (nm[i] && nm[i] != '<' && i < 23) { q->name[i] = nm[i]; i++; } q->name[i] = 0; }
                     const char *cc = valOf(it, pe, "name=\"CanCollide\"");
                     if (cc && !strncmp(cc, "false", 5)) q->solid = 0;
                     const char *tr = valOf(it, pe, "name=\"Transparency\"");
                     if (tr) { q->trans = (float)atof(tr); if (q->trans > 0.95f) q->vis = 0; }
-                    if (sx < 0.2f && sy < 0.2f && sz < 0.2f) q->vis = 0;
-                    if (!strncmp(cls, "SpawnLocation\"", 14)) {
-                        spawnX = x * S; spawnY = (y + sy * 0.5f + 3) * S; spawnZ = z * S;
-                    }
+                    const char *ts = valOf(it, pe, "name=\"TopSurface\"");
+                    if (!ts) ts = valOf(it, pe, "name=\"topSurface\"");
+                    if (ts) q->stud = atoi(ts) == 3;
+                    q->seat = seat;
+                    if (spawn) { spawnX = x * S; spawnY = (y + sy * 0.5f + 3) * S; spawnZ = z * S; }
                     idx = n;
                 }
             }
-        } else if (isScript && nscripts < MAXS) {
+        } else if ((ISCLS("Script") || ISCLS("LocalScript")) && nscripts < MAXS) {
             const char *so = findIn(it, pe, "name=\"Source\"");
             const char *cd = so ? strstr(so, "<![CDATA[") : NULL;
             const char *ce = cd ? strstr(cd + 9, "]]>") : NULL;
@@ -230,13 +628,13 @@ static void parseXml(const char *buf) {
                 int len = (int)(ce - (cd + 9));
                 if (len > MAXSRC) len = MAXSRC;
                 char *s = (char *)malloc(len + 1);
-                if (s) {
-                    memcpy(s, cd + 9, len); s[len] = 0;
-                    scripts[nscripts].src = s;
-                    scripts[nscripts].part = (d > 0 && d - 1 < 64) ? stack[d - 1] : -1;
-                    nscripts++;
-                }
+                if (s) { memcpy(s, cd + 9, len); s[len] = 0; scripts[nscripts].src = s; scripts[nscripts].part = par; nscripts++; }
             }
+        } else if ((ISCLS("Fire") || ISCLS("Smoke") || ISCLS("Sparkles")) && par >= 0 && nemit < MAXFX) {
+            emit[nemit].part = par; emit[nemit].kind = ISCLS("Fire") ? 1 : ISCLS("Smoke") ? 2 : 3; nemit++;
+        } else if (ISCLS("Lighting")) {
+            const char *tod = valOf(it, pe, "name=\"TimeOfDay\"");
+            if (tod) setTime((float)atoi(tod));
         }
         if (d < 64) stack[d] = idx;
         d++;
@@ -249,8 +647,9 @@ static void loadPlace(const char *name) {
     snprintf(path, sizeof path, "/Roroblox/%s", name);
     strncpy(placeName, name, 63); placeName[63] = 0;
     freeScripts();
-    nparts = 0; nlog = 0;
+    nparts = 0; nlog = 0; nemit = 0;
     spawnX = 0; spawnY = 5 * S; spawnZ = 0;
+    setTime(14);
     FILE *f = fopen(path, "rb");
     if (!f) { addLog("Cannot open file"); defaultWorld(); return; }
     fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
@@ -259,7 +658,6 @@ static void loadPlace(const char *name) {
     if (!buf) { fclose(f); addLog("Out of memory"); defaultWorld(); return; }
     rd = fread(buf, 1, rd, f); buf[rd] = 0; fclose(f);
     if (sz > MAXREAD) addLog("File big: read first 1.5MB");
-
     if (!strncmp(buf, "<roblox!", 8)) {
         addLog("Binary .rbxl: not yet,");
         addLog("save as .rbxlx in Studio.");
@@ -270,6 +668,48 @@ static void loadPlace(const char *name) {
         if (nparts == 0) { addLog("No parts found"); defaultWorld(); }
     }
     free(buf);
+}
+
+// ------------------------------------------------------- particles/effects ----
+static unsigned rngs = 12345;
+static float frand(void) { rngs = rngs * 1664525u + 1013904223u; return ((rngs >> 8) & 0xFFFF) / 65535.0f; }
+static void spawnP(float x, float y, float z, float vx, float vy, float vz, int life, u16 col, float size) {
+    for (int i = 0; i < MAXPT; i++)
+        if (pts[i].life <= 0) { pts[i] = (Particle){x, y, z, vx, vy, vz, (short)life, col, size}; return; }
+}
+static void explode(float x, float y, float z, float r) {
+    for (int i = 0; i < 28; i++) {
+        float a = frand() * 6.283f, b = (frand() - 0.3f) * 2.0f, s = 0.03f + frand() * 0.06f;
+        spawnP(x, y, z, cosf(a) * s * 1.5f, b * s * 2, sinf(a) * s * 1.5f, 26 + (int)(frand() * 14),
+               frand() > 0.5f ? RGB15(31, 18 + (int)(frand() * 10), 2) : RGB15(31, 6, 1), 0.07f + frand() * 0.06f);
+    }
+    float rr = r * S;
+    float dx = px - x, dy = (py + 0.6f) - y, dz = pz - z;
+    if (dx * dx + dy * dy + dz * dz < rr * rr) { plHealth = 0; needRespawn = 1; }
+    for (int i = 0; i < nparts; i++) {
+        Part *p = &parts[i];
+        if (p->anchored) continue;
+        float ex = p->x - x, ey = p->y - y, ez = p->z - z;
+        if (ex * ex + ey * ey + ez * ez < rr * rr) { p->asleep = 0; p->vy = 0.2f; }
+    }
+}
+static void updateEffects(void) {
+    for (int i = 0; i < nemit; i++) {
+        Part *p = &parts[emit[i].part];
+        if (p->hx == 0 || fabsf(p->x - px) > 8 || fabsf(p->z - pz) > 8) continue;
+        if (frand() > 0.55f) continue;
+        float tx = p->x + (frand() - 0.5f) * p->hx, tz = p->z + (frand() - 0.5f) * p->hz, ty = p->y + p->hy;
+        switch (emit[i].kind) {
+            case 1: spawnP(tx, ty, tz, 0, 0.02f + frand() * 0.02f, 0, 16 + (int)(frand() * 10), frand() > 0.4f ? RGB15(31, 15 + (int)(frand() * 12), 2) : RGB15(31, 28, 6), 0.06f + frand() * 0.04f); break;
+            case 2: spawnP(tx, ty, tz, (frand() - 0.5f) * 0.01f, 0.015f, 0, 30, RGB15(14, 14, 14), 0.08f + frand() * 0.05f); break;
+            default: spawnP(tx, ty + frand() * 0.4f, tz, (frand() - 0.5f) * 0.02f, 0.01f, (frand() - 0.5f) * 0.02f, 14, frand() > 0.5f ? RGB15(31, 31, 31) : RGB15(31, 31, 8), 0.03f);
+        }
+    }
+    for (int i = 0; i < MAXPT; i++) {
+        if (pts[i].life <= 0) continue;
+        pts[i].life--; pts[i].x += pts[i].vx; pts[i].y += pts[i].vy; pts[i].z += pts[i].vz;
+        pts[i].vy -= 0.0005f;
+    }
 }
 
 // ------------------------------------------------------------------ Lua ----
@@ -435,21 +875,65 @@ static const char PRELUDE[] =
 "char.FindFirstChild = function(self, n) return rawget(self, n) end\n"
 "char.FindFirstChildOfClass = function(self, c) if c == \"Humanoid\" then return hum end end\n"
 "function __died() for _, f in ipairs(diedH) do spawn(f) end end\n"
-"local player = {Name = \"Player\", UserId = 1, Character = char}\n"
+"local function newSignal()\n"
+"  local hs = {}\n"
+"  return {Connect = function(self, fn) hs[#hs + 1] = fn; return {Disconnect = function() end} end,\n"
+"          _fire = function(...) for _, f in ipairs(hs) do spawn(f, ...) end end}\n"
+"end\n"
+"local player = {Name = \"Player\", UserId = 1, Character = char, PlayerAdded = nil}\n"
+"player.CharacterAdded = newSignal()\n"
 "local Players = {LocalPlayer = player, GetPlayerFromCharacter = function() return player end,\n"
-"  GetPlayers = function() return {player} end}\n"
-"game = setmetatable({Workspace = workspace, Players = Players,\n"
+"  GetPlayers = function() return {player} end, PlayerAdded = newSignal(), PlayerRemoving = newSignal()}\n"
+"local Lighting = setmetatable({}, {__newindex = function(t, k, v)\n"
+"  if k == \"TimeOfDay\" then __time(tonumber(string.match(tostring(v), \"^(%d+)\")) or 14) end\n"
+"  rawset(t, k, v)\n"
+"end})\n"
+"local Debris = {AddItem = function(self, o, t)\n"
+"  delay(t or 10, function() if o and o.Destroy then o:Destroy() end end)\n"
+"end}\n"
+"game = setmetatable({Workspace = workspace, Players = Players, Lighting = Lighting, Debris = Debris,\n"
 "  GetService = function(self, n)\n"
-"    if n == \"Workspace\" then return workspace elseif n == \"Players\" then return Players end\n"
+"    if n == \"Workspace\" then return workspace elseif n == \"Players\" then return Players\n"
+"    elseif n == \"Lighting\" then return Lighting elseif n == \"Debris\" then return Debris end\n"
 "    return dummy\n"
 "  end}, {__index = function() return dummy end})\n"
-"Instance = {new = function(cn)\n"
-"  if cn == \"Part\" or cn == \"SpawnLocation\" then\n"
-"    local i = __new()\n"
-"    if i then return part(i) end\n"
+"local FX = {Fire = 1, Smoke = 2, Sparkles = 3}\n"
+"local function effect(cn)\n"
+"  local o = {ClassName = cn, Name = cn}\n"
+"  o.Destroy = function(self) if cn == \"Message\" or cn == \"Hint\" then __msg(\"\", 0) end end\n"
+"  return setmetatable(o, {__newindex = function(t, k, v)\n"
+"    rawset(t, k, v)\n"
+"    if k == \"Parent\" and v ~= nil then\n"
+"      if FX[cn] then\n"
+"        if type(v) == \"table\" and rawget(v, \"__i\") then __fx(v.__i, FX[cn]) end\n"
+"      elseif cn == \"Explosion\" then\n"
+"        local p = rawget(t, \"Position\") or Vector3.new(0, 0, 0)\n"
+"        __explode(p.X, p.Y, p.Z, rawget(t, \"BlastRadius\") or 4)\n"
+"      elseif cn == \"Message\" or cn == \"Hint\" then\n"
+"        __msg(tostring(rawget(t, \"Text\") or \"\"), cn == \"Hint\" and 2 or 1)\n"
+"      end\n"
+"    elseif k == \"Text\" and (cn == \"Message\" or cn == \"Hint\") and rawget(t, \"Parent\") then\n"
+"      __msg(tostring(v), cn == \"Hint\" and 2 or 1)\n"
+"    end\n"
+"  end})\n"
+"end\n"
+"Instance = {new = function(cn, parent)\n"
+"  local o\n"
+"  if cn == \"Part\" or cn == \"SpawnLocation\" or cn == \"Seat\" or cn == \"WedgePart\" then\n"
+"    local i = __new(cn == \"WedgePart\" and 3 or 0)\n"
+"    if i then o = part(i) end\n"
+"  elseif FX[cn] or cn == \"Explosion\" or cn == \"Message\" or cn == \"Hint\" then\n"
+"    o = effect(cn)\n"
 "  end\n"
-"  return dummy\n"
+"  if not o then return dummy end\n"
+"  if parent then o.Parent = parent end\n"
+"  return o\n"
 "end}\n"
+"function __start()\n"
+"  Players.PlayerAdded._fire(player)\n"
+"  player.CharacterAdded._fire(char)\n"
+"end\n"
+"function __respawned() player.CharacterAdded._fire(char) end\n"
 "function __run(src, pi)\n"
 "  local env = setmetatable({script = {Name = \"Script\", Parent = pi and part(pi) or workspace}}, {__index = _G})\n"
 "  local f, err = load(src, \"=script\", \"t\", env)\n"
@@ -475,7 +959,7 @@ static int l_get(lua_State *l) {
     Part *p = &parts[pidx(l, 1)];
     const char *k = luaL_checkstring(l, 2);
     if (!strcmp(k, "Position")) { lua_pushnumber(l, p->x / S); lua_pushnumber(l, p->y / S); lua_pushnumber(l, p->z / S); return 3; }
-    if (!strcmp(k, "Size")) { lua_pushnumber(l, p->hx * 2 / S); lua_pushnumber(l, p->hy * 2 / S); lua_pushnumber(l, p->hz * 2 / S); return 3; }
+    if (!strcmp(k, "Size")) { lua_pushnumber(l, p->lhx * 2 / S); lua_pushnumber(l, p->lhy * 2 / S); lua_pushnumber(l, p->lhz * 2 / S); return 3; }
     if (!strcmp(k, "Color")) {
         lua_pushnumber(l, (p->col & 31) / 31.0f); lua_pushnumber(l, ((p->col >> 5) & 31) / 31.0f);
         lua_pushnumber(l, ((p->col >> 10) & 31) / 31.0f); return 3;
@@ -483,28 +967,49 @@ static int l_get(lua_State *l) {
     if (!strcmp(k, "Name")) { lua_pushstring(l, p->name); return 1; }
     if (!strcmp(k, "Transparency")) { lua_pushnumber(l, p->trans); return 1; }
     if (!strcmp(k, "CanCollide")) { lua_pushboolean(l, p->solid); return 1; }
-    if (!strcmp(k, "Anchored")) { lua_pushboolean(l, 1); return 1; }
+    if (!strcmp(k, "Anchored")) { lua_pushboolean(l, p->anchored); return 1; }
     lua_pushnil(l); return 1;
 }
 static int c5(float v) { int i = (int)(v * 31.0f + 0.5f); return i < 0 ? 0 : (i > 31 ? 31 : i); }
 static int l_set(lua_State *l) {
     Part *p = &parts[pidx(l, 1)];
     const char *k = luaL_checkstring(l, 2);
-    if (!strcmp(k, "Position")) { p->x = luaL_checknumber(l, 3) * S; p->y = luaL_checknumber(l, 4) * S; p->z = luaL_checknumber(l, 5) * S; }
-    else if (!strcmp(k, "Size")) { p->hx = luaL_checknumber(l, 3) * S * 0.5f; p->hy = luaL_checknumber(l, 4) * S * 0.5f; p->hz = luaL_checknumber(l, 5) * S * 0.5f; }
+    if (!strcmp(k, "Position")) { p->x = luaL_checknumber(l, 3) * S; p->y = luaL_checknumber(l, 4) * S; p->z = luaL_checknumber(l, 5) * S; p->asleep = 0; p->vy = 0; }
+    else if (!strcmp(k, "Size")) { p->lhx = luaL_checknumber(l, 3) * S * 0.5f; p->lhy = luaL_checknumber(l, 4) * S * 0.5f; p->lhz = luaL_checknumber(l, 5) * S * 0.5f; partFinalize(p); p->asleep = 0; }
     else if (!strcmp(k, "Color")) p->col = RGB15(c5(luaL_checknumber(l, 3)), c5(luaL_checknumber(l, 4)), c5(luaL_checknumber(l, 5)));
     else if (!strcmp(k, "Transparency")) { p->trans = luaL_checknumber(l, 3); p->vis = p->trans < 0.95f; }
     else if (!strcmp(k, "CanCollide")) p->solid = lua_toboolean(l, 3);
+    else if (!strcmp(k, "Anchored")) { p->anchored = lua_toboolean(l, 3); p->asleep = 0; p->vy = 0; }
     else if (!strcmp(k, "Name")) { strncpy(p->name, luaL_checkstring(l, 3), 23); p->name[23] = 0; }
-    else if (!strcmp(k, "Destroy")) { p->hx = p->hy = p->hz = 0; p->solid = p->vis = p->listen = 0; }
+    else if (!strcmp(k, "Destroy")) { p->hx = p->hy = p->hz = p->lhx = p->lhy = p->lhz = 0; p->solid = p->vis = p->listen = 0; p->anchored = 1; }
     return 0;
 }
 static int l_listen(lua_State *l) { parts[pidx(l, 1)].listen = 1; return 0; }
 static int l_new(lua_State *l) {
-    int n = addPart(0, 3, 0, 4, 1, 2, RGB15(18, 18, 18));
-    if (n < 0) lua_pushnil(l); else lua_pushinteger(l, n + 1);
+    int n = addPart(0, 12, 0, 4, 1, 2, RGB15(18, 18, 18));
+    if (n < 0) { lua_pushnil(l); return 1; }
+    parts[n].anchored = 0;
+    if ((int)luaL_optinteger(l, 1, 0) == 3) { parts[n].shape = SH_WEDGE; partFinalize(&parts[n]); }
+    lua_pushinteger(l, n + 1);
     return 1;
 }
+static int l_fx(lua_State *l) {
+    int i = pidx(l, 1);
+    if (nemit < MAXFX) { emit[nemit].part = i; emit[nemit].kind = (int)luaL_checkinteger(l, 2); nemit++; }
+    return 0;
+}
+static int l_explode(lua_State *l) {
+    explode((float)luaL_checknumber(l, 1) * S, (float)luaL_checknumber(l, 2) * S, (float)luaL_checknumber(l, 3) * S, (float)luaL_checknumber(l, 4));
+    return 0;
+}
+static int l_msg(lua_State *l) {
+    const char *t = luaL_checkstring(l, 1);
+    msgKind = (int)luaL_checkinteger(l, 2);
+    strncpy(msgText, t, 79); msgText[79] = 0;
+    msgTimer = (msgKind && msgText[0]) ? 360 : 0;
+    return 0;
+}
+static int l_time(lua_State *l) { setTime((float)luaL_checknumber(l, 1)); return 0; }
 static int l_getp(lua_State *l) {
     const char *k = luaL_checkstring(l, 1);
     if (!strcmp(k, "Position")) { lua_pushnumber(l, px / S); lua_pushnumber(l, py / S); lua_pushnumber(l, pz / S); return 3; }
@@ -516,7 +1021,7 @@ static int l_getp(lua_State *l) {
 }
 static int l_setp(lua_State *l) {
     const char *k = luaL_checkstring(l, 1);
-    if (!strcmp(k, "Position")) { px = luaL_checknumber(l, 2) * S; py = luaL_checknumber(l, 3) * S; pz = luaL_checknumber(l, 4) * S; vy = 0; }
+    if (!strcmp(k, "Position")) { px = luaL_checknumber(l, 2) * S; py = luaL_checknumber(l, 3) * S; pz = luaL_checknumber(l, 4) * S; vy = 0; sitting = 0; }
     else if (!strcmp(k, "Health")) { plHealth = luaL_checknumber(l, 2); if (plHealth <= 0) needRespawn = 1; }
     else if (!strcmp(k, "WalkSpeed")) plWalk = luaL_checknumber(l, 2);
     else if (!strcmp(k, "JumpPower")) plJump = luaL_checknumber(l, 2);
@@ -524,9 +1029,7 @@ static int l_setp(lua_State *l) {
 }
 
 static void luaStop(void) { if (L) { lua_close(L); L = NULL; } }
-
 static void luaErr(void) { addLogWrap(lua_tostring(L, -1)); lua_pop(L, 1); }
-
 static void luaStart(void) {
     luaStop();
     if (nscripts == 0) return;
@@ -537,11 +1040,13 @@ static void luaStart(void) {
     luaL_requiref(L, "string", luaopen_string, 1); lua_pop(L, 1);
     luaL_requiref(L, "math", luaopen_math, 1); lua_pop(L, 1);
     luaL_requiref(L, "coroutine", luaopen_coroutine, 1); lua_pop(L, 1);
-    lua_register(L, "__log", l_log);   lua_register(L, "__count", l_count);
-    lua_register(L, "__find", l_find); lua_register(L, "__get", l_get);
-    lua_register(L, "__set", l_set);   lua_register(L, "__listen", l_listen);
-    lua_register(L, "__new", l_new);   lua_register(L, "__getp", l_getp);
-    lua_register(L, "__setp", l_setp);
+    lua_register(L, "__log", l_log);     lua_register(L, "__count", l_count);
+    lua_register(L, "__find", l_find);   lua_register(L, "__get", l_get);
+    lua_register(L, "__set", l_set);     lua_register(L, "__listen", l_listen);
+    lua_register(L, "__new", l_new);     lua_register(L, "__getp", l_getp);
+    lua_register(L, "__setp", l_setp);   lua_register(L, "__fx", l_fx);
+    lua_register(L, "__explode", l_explode); lua_register(L, "__msg", l_msg);
+    lua_register(L, "__time", l_time);
     if (luaL_dostring(L, PRELUDE)) { luaErr(); luaStop(); return; }
     for (int i = 0; i < nscripts; i++) {
         lua_getglobal(L, "__run");
@@ -549,6 +1054,8 @@ static void luaStart(void) {
         if (scripts[i].part >= 0) lua_pushinteger(L, scripts[i].part + 1); else lua_pushnil(L);
         if (lua_pcall(L, 2, 0, 0)) luaErr();
     }
+    lua_getglobal(L, "__start");
+    if (lua_pcall(L, 0, 0, 0)) luaErr();
 }
 static void luaTick(void) {
     if (!L) return;
@@ -563,39 +1070,231 @@ static void luaFire(const char *fn, int arg) {
     if (lua_pcall(L, n, 0, 0)) luaErr();
 }
 
-// ------------------------------------------------------------- drawing ----
+// ------------------------------------------------------------- 3D drawing ----
 static u16 shade(u16 c, int f) {
+    f = (f * ambient) >> 4;
     int r = c & 31, g = (c >> 5) & 31, b = (c >> 10) & 31;
     return RGB15((r * f) >> 4, (g * f) >> 4, (b * f) >> 4);
 }
+#define V(x, y, z, u, v) do { glTexCoord2f(u, v); glVertex3f(x, y, z); } while (0)
 
-static void box(float x0, float y0, float z0, float x1, float y1, float z1, u16 c) {
+// mask bits: 1 top, 2 +z, 4 -z, 8 +x, 16 -x.  ou>=0 -> stud texture coords on top
+static void boxM(float x0, float y0, float z0, float x1, float y1, float z1, u16 c, int mask, float ou, float ov) {
     glBegin(GL_QUADS);
+    if (mask & 1) {
+        glColor(shade(c, 16));
+        if (ou >= 0) {
+            float u1 = ou + (x1 - x0) * 64, v1 = ov + (z1 - z0) * 64;
+            V(x0, y1, z0, ou, ov); V(x0, y1, z1, ou, v1); V(x1, y1, z1, u1, v1); V(x1, y1, z0, u1, ov);
+        } else { V(x0, y1, z0, 2, 2); V(x0, y1, z1, 2, 2); V(x1, y1, z1, 2, 2); V(x1, y1, z0, 2, 2); }
+    }
+    if (mask & 2)  { glColor(shade(c, 13)); V(x0, y0, z1, 2, 2); V(x1, y0, z1, 2, 2); V(x1, y1, z1, 2, 2); V(x0, y1, z1, 2, 2); }
+    if (mask & 4)  { glColor(shade(c, 10)); V(x0, y0, z0, 2, 2); V(x0, y1, z0, 2, 2); V(x1, y1, z0, 2, 2); V(x1, y0, z0, 2, 2); }
+    if (mask & 8)  { glColor(shade(c, 11)); V(x1, y0, z0, 2, 2); V(x1, y1, z0, 2, 2); V(x1, y1, z1, 2, 2); V(x1, y0, z1, 2, 2); }
+    if (mask & 16) { glColor(shade(c, 8));  V(x0, y0, z0, 2, 2); V(x0, y0, z1, 2, 2); V(x0, y1, z1, 2, 2); V(x0, y1, z0, 2, 2); }
+    glEnd();
+}
+static void box(float x0, float y0, float z0, float x1, float y1, float z1, u16 c) { boxM(x0, y0, z0, x1, y1, z1, c, 31, -1, 0); }
+
+static float sg[9], cg[9], latY[5], latR[5];
+static void initTables(void) {
+    for (int i = 0; i < 9; i++) { sg[i] = sinf(i * 0.7853982f); cg[i] = cosf(i * 0.7853982f); }
+    for (int k = 0; k < 5; k++) { float a = -1.5707963f + k * 0.7853982f; latY[k] = sinf(a); latR[k] = cosf(a); if (k == 0 || k == 4) latR[k] = 0; }
+}
+static int lightF(float nx, float ny, float nz) {
+    int f = (int)(11 + 5 * ny + 1.5f * nx + 0.5f * nz);
+    return f < 6 ? 6 : (f > 16 ? 16 : f);
+}
+static void ballM(float ex, float ey, float ez, u16 c) {
+    glBegin(GL_TRIANGLES);
+    for (int s = 0; s < 8; s++) {
+        float nx = (cg[s] + cg[s + 1]) * 0.35f, nz = (sg[s] + sg[s + 1]) * 0.35f;
+        glColor(shade(c, lightF(nx, -0.6f, nz)));
+        V(0, -ey, 0, 2, 2); V(cg[s] * latR[1] * ex, latY[1] * ey, sg[s] * latR[1] * ez, 2, 2); V(cg[s + 1] * latR[1] * ex, latY[1] * ey, sg[s + 1] * latR[1] * ez, 2, 2);
+        glColor(shade(c, lightF(nx, 0.6f, nz)));
+        V(0, ey, 0, 2, 2); V(cg[s + 1] * latR[3] * ex, latY[3] * ey, sg[s + 1] * latR[3] * ez, 2, 2); V(cg[s] * latR[3] * ex, latY[3] * ey, sg[s] * latR[3] * ez, 2, 2);
+    }
+    glEnd();
+    glBegin(GL_QUADS);
+    for (int b = 1; b <= 2; b++)
+        for (int s = 0; s < 8; s++) {
+            float nx = (cg[s] + cg[s + 1]) * 0.5f, nz = (sg[s] + sg[s + 1]) * 0.5f, ny = (latY[b] + latY[b + 1]) * 0.5f;
+            glColor(shade(c, lightF(nx, ny, nz)));
+            V(cg[s] * latR[b] * ex, latY[b] * ey, sg[s] * latR[b] * ez, 2, 2);
+            V(cg[s + 1] * latR[b] * ex, latY[b] * ey, sg[s + 1] * latR[b] * ez, 2, 2);
+            V(cg[s + 1] * latR[b + 1] * ex, latY[b + 1] * ey, sg[s + 1] * latR[b + 1] * ez, 2, 2);
+            V(cg[s] * latR[b + 1] * ex, latY[b + 1] * ey, sg[s] * latR[b + 1] * ez, 2, 2);
+        }
+    glEnd();
+}
+static void cylM(float ex, float ey, float ez, u16 c) {
+    glBegin(GL_QUADS);
+    for (int s = 0; s < 8; s++) {
+        float nx = (cg[s] + cg[s + 1]) * 0.5f, nz = (sg[s] + sg[s + 1]) * 0.5f;
+        glColor(shade(c, lightF(nx, 0, nz)));
+        V(cg[s] * ex, -ey, sg[s] * ez, 2, 2); V(cg[s + 1] * ex, -ey, sg[s + 1] * ez, 2, 2);
+        V(cg[s + 1] * ex, ey, sg[s + 1] * ez, 2, 2); V(cg[s] * ex, ey, sg[s] * ez, 2, 2);
+    }
+    glEnd();
+    glBegin(GL_TRIANGLES);
     glColor(shade(c, 16));
-    glVertex3f(x0, y1, z0); glVertex3f(x0, y1, z1); glVertex3f(x1, y1, z1); glVertex3f(x1, y1, z0);
-    glColor(shade(c, 13));
-    glVertex3f(x0, y0, z1); glVertex3f(x1, y0, z1); glVertex3f(x1, y1, z1); glVertex3f(x0, y1, z1);
-    glColor(shade(c, 10));
-    glVertex3f(x0, y0, z0); glVertex3f(x0, y1, z0); glVertex3f(x1, y1, z0); glVertex3f(x1, y0, z0);
-    glColor(shade(c, 11));
-    glVertex3f(x1, y0, z0); glVertex3f(x1, y1, z0); glVertex3f(x1, y1, z1); glVertex3f(x1, y0, z1);
-    glColor(shade(c, 8));
-    glVertex3f(x0, y0, z0); glVertex3f(x0, y0, z1); glVertex3f(x0, y1, z1); glVertex3f(x0, y1, z0);
+    for (int s = 0; s < 8; s++) { V(0, ey, 0, 2, 2); V(cg[s + 1] * ex, ey, sg[s + 1] * ez, 2, 2); V(cg[s] * ex, ey, sg[s] * ez, 2, 2); }
+    glColor(shade(c, 7));
+    for (int s = 0; s < 8; s++) { V(0, -ey, 0, 2, 2); V(cg[s] * ex, -ey, sg[s] * ez, 2, 2); V(cg[s + 1] * ex, -ey, sg[s + 1] * ez, 2, 2); }
     glEnd();
+}
+static void wedgeM(float ex, float ey, float ez, u16 c) {
+    glBegin(GL_QUADS);
+    glColor(shade(c, 15)); V(-ex, ey, -ez, 2, 2); V(ex, ey, -ez, 2, 2); V(ex, -ey, ez, 2, 2); V(-ex, -ey, ez, 2, 2);
+    glColor(shade(c, 10)); V(-ex, -ey, -ez, 2, 2); V(-ex, ey, -ez, 2, 2); V(ex, ey, -ez, 2, 2); V(ex, -ey, -ez, 2, 2);
+    glColor(shade(c, 7));  V(-ex, -ey, -ez, 2, 2); V(ex, -ey, -ez, 2, 2); V(ex, -ey, ez, 2, 2); V(-ex, -ey, ez, 2, 2);
+    glEnd();
+    glBegin(GL_TRIANGLES);
+    glColor(shade(c, 11)); V(ex, -ey, -ez, 2, 2); V(ex, ey, -ez, 2, 2); V(ex, -ey, ez, 2, 2);
+    glColor(shade(c, 8));  V(-ex, -ey, -ez, 2, 2); V(-ex, -ey, ez, 2, 2); V(-ex, ey, -ez, 2, 2);
+    glEnd();
+}
+static void multRot(const float *r) {
+    m4x4 m;
+    m.m[0] = floattof32(r[0]); m.m[1] = floattof32(r[3]); m.m[2] = floattof32(r[6]); m.m[3] = 0;
+    m.m[4] = floattof32(r[1]); m.m[5] = floattof32(r[4]); m.m[6] = floattof32(r[7]); m.m[7] = 0;
+    m.m[8] = floattof32(r[2]); m.m[9] = floattof32(r[5]); m.m[10] = floattof32(r[8]); m.m[11] = 0;
+    m.m[12] = 0; m.m[13] = 0; m.m[14] = 0; m.m[15] = floattof32(1);
+    glMultMatrix4x4(&m);
 }
 
-static void quad(float x0, float y0, float x1, float y1, float z, u16 c) {
+static void drawWorld(float cx, float cy, float cz) {
+    int drawn = 0;
+    glBindTexture(0, texStud);
+    for (int i = 0; i < nparts && drawn < MAXDRAW; i++) {
+        Part *p = &parts[i];
+        if (!p->vis || p->hx == 0) continue;
+        if (fabsf(p->x - cx) > p->hx + WIN || fabsf(p->z - cz) > p->hz + WIN) continue;
+        if (!p->rotated && p->shape == SH_BLOCK) {
+            float lx = fmaxf(p->x - p->hx, cx - WIN), hx = fminf(p->x + p->hx, cx + WIN);
+            float ly = fmaxf(p->y - p->hy, cy - WIN), hy = fminf(p->y + p->hy, cy + WIN);
+            float lz = fmaxf(p->z - p->hz, cz - WIN), hz = fminf(p->z + p->hz, cz + WIN);
+            if (lx >= hx || ly >= hy || lz >= hz) continue;
+            float ou = -1, ov = 0;
+            if (p->stud) {
+                ou = fmodf(lx * 64.0f, 16.0f); if (ou < 0) ou += 16;
+                ov = fmodf(lz * 64.0f, 16.0f); if (ov < 0) ov += 16;
+            }
+            glPushMatrix();
+            glTranslatef((lx + hx) * 0.5f, (ly + hy) * 0.5f, (lz + hz) * 0.5f);
+            float ex = (hx - lx) * 0.5f, ey = (hy - ly) * 0.5f, ez = (hz - lz) * 0.5f;
+            boxM(-ex, -ey, -ez, ex, ey, ez, p->col, 31, ou, ov);
+            glPopMatrix(1);
+        } else {
+            float ex = p->rotated ? p->lhx : p->hx, ey = p->rotated ? p->lhy : p->hy, ez = p->rotated ? p->lhz : p->hz;
+            if (ex > 7.4f || ey > 7.4f || ez > 7.4f) continue;
+            glPushMatrix();
+            glTranslatef(p->x, p->y, p->z);
+            if (p->rotated) multRot(p->rot);
+            switch (p->shape) {
+                case SH_BALL: ballM(ex, ey, ez, p->col); break;
+                case SH_CYL: cylM(ex, ey, ez, p->col); break;
+                case SH_WEDGE: wedgeM(ex, ey, ez, p->col); break;
+                default: boxM(-ex, -ey, -ez, ex, ey, ez, p->col, 31, -1, 0);
+            }
+            glPopMatrix(1);
+        }
+        drawn++;
+    }
+}
+
+typedef struct { float legL, legR, armL, armR, spread, bob; } Pose;
+static void limb(float pxv, float pyv, float spread, float swing, u16 c) {
+    glPushMatrix();
+    glTranslatef(pxv, pyv, 0);
+    glRotatef(spread, 0, 0, 1);
+    glRotatef(swing, 1, 0, 0);
+    box(-0.125f, -0.5f, -0.125f, 0.125f, 0, 0.125f, c);
+    glPopMatrix(1);
+}
+static void drawCharacter(float x, float y, float z, float facing, const Pose *ps) {
+    glBindTexture(0, texStud);
+    glPushMatrix();
+    glTranslatef(x, y + ps->bob, z);
+    glRotatef(facing, 0, 1, 0);
+    box(-0.25f, 0.5f, -0.125f, 0.25f, 1.0f, 0.125f, RGB15(5, 12, 31));                       // torso
+    boxM(-0.15f, 1.0f, -0.15f, 0.15f, 1.3f, 0.15f, RGB15(31, 27, 6), 1 | 4 | 8 | 16, -1, 0); // head (no front)
+    limb(-0.125f, 0.5f, 0, ps->legL, RGB15(6, 22, 8));
+    limb(0.125f, 0.5f, 0, ps->legR, RGB15(6, 22, 8));
+    limb(-0.375f, 1.0f, -ps->spread, ps->armL, RGB15(31, 27, 6));
+    limb(0.375f, 1.0f, ps->spread, ps->armR, RGB15(31, 27, 6));
+    glBindTexture(0, texFace);                                                                // face decal
     glBegin(GL_QUADS);
-    glColor(c);
-    glVertex3f(x0, y1, z); glVertex3f(x1, y1, z); glVertex3f(x1, y0, z); glVertex3f(x0, y0, z);
+    glColor(RGB15(31, 31, 31));
+    glTexCoord2f(0, 0);   glVertex3f(-0.15f, 1.3f, 0.15f);
+    glTexCoord2f(32, 0);  glVertex3f(0.15f, 1.3f, 0.15f);
+    glTexCoord2f(32, 32); glVertex3f(0.15f, 1.0f, 0.15f);
+    glTexCoord2f(0, 32);  glVertex3f(-0.15f, 1.0f, 0.15f);
+    glEnd();
+    glPopMatrix(1);
+    glBindTexture(0, 0);
+}
+static void drawParticles(float yaw) {
+    glBindTexture(0, 0);
+    float rx = cosf(yaw), rz = -sinf(yaw);
+    for (int i = 0; i < MAXPT; i++) {
+        Particle *q = &pts[i];
+        if (q->life <= 0) continue;
+        float s = q->size * (q->life > 8 ? 1.0f : q->life / 8.0f);
+        glPushMatrix();
+        glTranslatef(q->x, q->y, q->z);
+        glBegin(GL_QUADS);
+        glColor(q->col);
+        glVertex3f(-rx * s, -s, -rz * s); glVertex3f(rx * s, -s, rz * s);
+        glVertex3f(rx * s, s, rz * s);    glVertex3f(-rx * s, s, -rz * s);
+        glEnd();
+        glPopMatrix(1);
+    }
+}
+
+// ---- 2D HUD drawn on the 3D screen in an orthographic pass (16 x 12 units) ----
+static void hudBegin(void) {
+    glMatrixMode(GL_PROJECTION); glLoadIdentity(); glOrtho(0, 16, 12, 0, 0.1f, 100);
+    glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+    glBindTexture(0, 0);
+}
+static void hq(float x0, float y0, float x1, float y1, u16 c) {
+    float a = x0 / 16, b = y0 / 16, cc = x1 / 16, d = y1 / 16;
+    glBegin(GL_QUADS); glColor(c);
+    glVertex3f(a, b, -1); glVertex3f(cc, b, -1); glVertex3f(cc, d, -1); glVertex3f(a, d, -1);
     glEnd();
 }
+static void hudGrad(float y0, float y1, u16 c0, u16 c1, float z) {
+    glBegin(GL_QUADS);
+    glColor(c0); glVertex3f(0, y0 / 16, z); glVertex3f(16, y0 / 16, z);
+    glColor(c1); glVertex3f(16, y1 / 16, z); glVertex3f(0, y1 / 16, z);
+    glEnd();
+}
+static void hudText(float x, float y, const char *s, u16 col, float sc) {
+    glBegin(GL_QUADS); glColor(col);
+    for (; *s; s++, x += 8 * sc) {
+        const u8 *g = FONT[*s & 127];
+        for (int r = 0; r < 8; r++) {
+            u8 b = g[r]; int c = 0;
+            while (c < 8) {
+                if (b & (1 << c)) {
+                    int c0 = c; while (c < 8 && (b & (1 << c))) c++;
+                    float a = (x + c0 * sc) / 16, d = (x + c * sc) / 16, e = (y + r * sc) / 16, f = (y + (r + 1) * sc) / 16;
+                    glVertex3f(a, e, -1); glVertex3f(d, e, -1); glVertex3f(d, f, -1); glVertex3f(a, f, -1);
+                } else c++;
+            }
+        }
+    }
+    glEnd();
+}
+static void hudTextS(float x, float y, const char *s, u16 col, u16 sh, float sc) { hudText(x + sc, y + sc, s, sh, sc); hudText(x, y, s, col, sc); }
+static void hudTextC(float cx, float y, const char *s, u16 col, u16 sh, float sc) { hudTextS(cx - strlen(s) * 4 * sc, y, s, col, sh, sc); }
 
 static void drawIcon(float x, float y, float s, float rot, float z) {
     glPushMatrix();
     glTranslatef(x, y, z);
     glRotatef(rot, 0, 1, 0);
-    glBindTexture(0, texId);
+    glBindTexture(0, texIcon);
     glBegin(GL_QUADS);
     glColor(RGB15(31, 31, 31));
     glTexCoord2f(0, 0);   glVertex3f(-s, s, 0);
@@ -607,68 +1306,33 @@ static void drawIcon(float x, float y, float s, float rot, float z) {
     glPopMatrix(1);
 }
 
-// pixel font for the letters in ROROBLOX
-static const char *GLY[5][7] = {
-    {"1111.", "1...1", "1...1", "1111.", "1.1..", "1..1.", "1...1"},   // R
-    {".111.", "1...1", "1...1", "1...1", "1...1", "1...1", ".111."},   // O
-    {"1111.", "1...1", "1...1", "1111.", "1...1", "1...1", "1111."},   // B
-    {"1....", "1....", "1....", "1....", "1....", "1....", "11111"},   // L
-    {"1...1", "1...1", ".1.1.", "..1..", ".1.1.", "1...1", "1...1"},   // X
-};
-static void drawTitle(float cx, float cy, float p, u16 col, float z) {
-    const char *s = "ROROBLOX";
-    int n = 8;
-    float x0 = cx - (n * 6 - 1) * p * 0.5f;
-    for (int i = 0; i < n; i++) {
-        int g = s[i] == 'R' ? 0 : s[i] == 'O' ? 1 : s[i] == 'B' ? 2 : s[i] == 'L' ? 3 : 4;
-        for (int r = 0; r < 7; r++)
-            for (int c = 0; c < 5; c++)
-                if (GLY[g][r][c] == '1') {
-                    float x = x0 + (i * 6 + c) * p, y = cy - r * p;
-                    quad(x, y - p, x + p, y, z, col);
-                }
+static void drawGameHud(void) {
+    hudBegin();
+    glPolyFmt(POLY_ALPHA(14) | POLY_CULL_NONE | POLY_ID(2));
+    hq(4, 4, 112, 30, RGB15(0, 0, 0));                 // health panel
+    hq(176, 4, 252, 22, RGB15(0, 0, 0));               // player list
+    glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(3));
+    hudTextS(8, 7, "Health", RGB15(31, 31, 31), RGB15(1, 1, 1), 1);
+    hq(8, 18, 108, 26, RGB15(2, 2, 3));
+    int hp = (int)plHealth; if (hp < 0) hp = 0; if (hp > 100) hp = 100;
+    u16 hc = hp > 60 ? RGB15(8, 26, 8) : hp > 30 ? RGB15(30, 26, 5) : RGB15(29, 7, 6);
+    hq(9, 19, 9 + hp * 98 / 100.0f, 25, hc);
+    hudTextS(180, 9, "Player", RGB15(31, 31, 31), RGB15(1, 1, 1), 1);
+    if (msgTimer > 0) {
+        glPolyFmt(POLY_ALPHA(12) | POLY_CULL_NONE | POLY_ID(4));
+        if (msgKind == 1) hq(20, 70, 236, 120, RGB15(0, 0, 0)); else hq(0, 172, 256, 192, RGB15(0, 0, 0));
+        glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(5));
+        char ln[33]; int len = strlen(msgText);
+        if (msgKind == 1) {
+            for (int o = 0, row = 0; o < len && row < 4; o += 26, row++) {
+                strncpy(ln, msgText + o, 26); ln[26] = 0;
+                hudTextC(128, 76 + row * 11, ln, RGB15(31, 31, 31), RGB15(1, 1, 1), 1);
+            }
+        } else {
+            strncpy(ln, msgText, 32); ln[32] = 0;
+            hudTextC(128, 178, ln, RGB15(31, 31, 31), RGB15(1, 1, 1), 1);
+        }
     }
-}
-
-static void drawWorld(float cx, float cy, float cz) {
-    int drawn = 0;
-    for (int i = 0; i < nparts && drawn < MAXDRAW; i++) {
-        Part *p = &parts[i];
-        if (!p->vis) continue;
-        if (fabsf(p->x - cx) > p->hx + WIN || fabsf(p->z - cz) > p->hz + WIN) continue;
-        float lx = fmaxf(p->x - p->hx, cx - WIN), hx = fminf(p->x + p->hx, cx + WIN);
-        float ly = fmaxf(p->y - p->hy, cy - WIN), hy = fminf(p->y + p->hy, cy + WIN);
-        float lz = fmaxf(p->z - p->hz, cz - WIN), hz = fminf(p->z + p->hz, cz + WIN);
-        if (lx >= hx || ly >= hy || lz >= hz) continue;
-        glPushMatrix();
-        glTranslatef((lx + hx) * 0.5f, (ly + hy) * 0.5f, (lz + hz) * 0.5f);
-        float ex = (hx - lx) * 0.5f, ey = (hy - ly) * 0.5f, ez = (hz - lz) * 0.5f;
-        box(-ex, -ey, -ez, ex, ey, ez, p->col);
-        glPopMatrix(1);
-        drawn++;
-    }
-}
-
-static void drawCharacter(float x, float y, float z, float facing, float swing) {
-    glPushMatrix();
-    glTranslatef(x, y, z);
-    glRotatef(facing, 0, 1, 0);
-    box(-0.25f, 0.5f, -0.125f, 0.25f, 1.0f, 0.125f, RGB15(5, 12, 31));
-    box(-0.15f, 1.0f, -0.15f, 0.15f, 1.3f, 0.15f, RGB15(31, 27, 6));
-    box(-0.09f, 1.08f, 0.15f, 0.09f, 1.18f, 0.165f, RGB15(2, 2, 2));
-    for (int s = -1; s <= 1; s += 2) {
-        glPushMatrix();
-        glTranslatef(0.125f * s, 0.5f, 0);
-        glRotatef(swing * s, 1, 0, 0);
-        box(-0.125f, -0.5f, -0.125f, 0.125f, 0, 0.125f, RGB15(6, 22, 8));
-        glPopMatrix(1);
-        glPushMatrix();
-        glTranslatef(0.375f * s, 1.0f, 0);
-        glRotatef(-swing * s, 1, 0, 0);
-        box(-0.125f, -0.5f, -0.125f, 0.125f, 0, 0.125f, RGB15(31, 27, 6));
-        glPopMatrix(1);
-    }
-    glPopMatrix(1);
 }
 
 // ------------------------------------------------------------- physics ----
@@ -692,185 +1356,226 @@ static void refreshNear(void) {
 static int hits(float x, float y, float z) {
     for (int k = 0; k < nnear; k++) {
         Part *p = &parts[nearIdx[k]];
-        if (x + PW > p->x - p->hx && x - PW < p->x + p->hx &&
-            y + PH > p->y - p->hy && y < p->y + p->hy &&
-            z + PW > p->z - p->hz && z - PW < p->z + p->hz) return 1;
+        if (!(x + PW > p->x - p->hx && x - PW < p->x + p->hx &&
+              z + PW > p->z - p->hz && z - PW < p->z + p->hz &&
+              y + PH > p->y - p->hy)) continue;
+        float top = p->y + p->hy;
+        if (p->shape == SH_WEDGE && p->yawonly && p->lhz > 0.001f) {
+            float lz = 1e9f;
+            for (int a = -1; a <= 1; a += 2) for (int b = -1; b <= 1; b += 2) {
+                float v = p->rs * (x + a * PW - p->x) + p->rc * (z + b * PW - p->z);
+                if (v < lz) lz = v;
+            }
+            if (lz < -p->lhz) lz = -p->lhz;
+            top = p->y + p->lhy - (lz + p->lhz) / (2 * p->lhz) * 2 * p->lhy;
+        }
+        if (y < top) return 1;
     }
     return 0;
 }
+static void physicsParts(void) {
+    static int rr;
+    int done = 0;
+    for (int k = 0; k < nparts && done < 6; k++) {
+        int i = (rr + k) % nparts;
+        Part *p = &parts[i];
+        if (p->anchored || p->asleep >= 20 || p->hx == 0) continue;
+        done++;
+        p->vy -= GRAV; if (p->vy < -0.5f) p->vy = -0.5f;
+        float ny = p->y + p->vy; int hit = 0;
+        for (int j = 0; j < nparts; j++) {
+            if (j == i) continue;
+            Part *q = &parts[j];
+            if (!q->solid) continue;
+            if (fabsf(q->x - p->x) >= q->hx + p->hx) continue;
+            if (fabsf(q->z - p->z) >= q->hz + p->hz) continue;
+            if (fabsf(q->y - ny) < q->hy + p->hy) { hit = 1; break; }
+        }
+        if (hit) { if (p->vy < 0) p->asleep++; p->vy = 0; } else { p->y = ny; p->asleep = 0; }
+    }
+    rr = nparts ? (rr + done + 1) % nparts : 0;
+}
 static void doRespawn(void) {
-    px = spawnX; py = spawnY; pz = spawnZ; vy = 0; plHealth = 100; needRespawn = 0;
-    luaFire("__died", 0);
+    px = spawnX; py = spawnY; pz = spawnZ; vy = 0; plHealth = 100; needRespawn = 0; sitting = 0;
+    luaFire("__respawned", 0);
 }
 static void checkTouches(void) {
-    if (!L) return;
     for (int i = 0; i < nparts; i++) {
         Part *p = &parts[i];
-        if (!p->listen) continue;
+        if (!p->listen && !p->seat) continue;
         int t = (px + PW + 0.06f > p->x - p->hx && px - PW - 0.06f < p->x + p->hx &&
                  py + PH + 0.06f > p->y - p->hy && py - 0.06f < p->y + p->hy &&
                  pz + PW + 0.06f > p->z - p->hz && pz - PW - 0.06f < p->z + p->hz);
-        if (t && !p->touching) luaFire("__fire", i + 1);
+        if (t && !p->touching) {
+            if (p->listen) luaFire("__fire", i + 1);
+            if (p->seat && !sitting && seatCool <= 0) { sitting = i + 1; px = p->x; pz = p->z; py = p->y + p->hy + 0.02f; vy = 0; }
+        }
         p->touching = t;
     }
 }
 
-// ------------------------------------------------------------------ UI ----
-static void drawBottomHud(void) {
-    iprintf("\x1b[0;0H");
-    iprintf("%-31.31s\n", placeName);
-    iprintf("hp%-3d x%-4d y%-4d z%-4d     \n", (int)plHealth, (int)(px / S), (int)(py / S), (int)(pz / S));
-    iprintf("-------------------------------\n");
-    iprintf("%-31s\n", "Drag stylus here: camera");
-    iprintf("-------------------------------\n");
-    iprintf("%-31s\n", "OUTPUT:");
-    for (int i = 0; i < MAXLOG; i++) iprintf("%-31.31s\n", i < nlog ? logbuf[i] : "");
-    iprintf("-------------------------------\n");
-    iprintf("%-31s\n", "DPAD move  A jump  L/R turn");
-    iprintf("%-31s\n", "SELECT respawn  START menu");
-}
-
+// ------------------------------------------------------------------ misc ----
 static void render3dBase(void) {
+    glClearColor(skyR, skyG, skyB, 31);
     glViewport(0, 0, 255, 191);
     glMatrixMode(GL_PROJECTION); glLoadIdentity();
     gluPerspective(70, 256.0f / 192.0f, 0.1f, 60);
     glMatrixMode(GL_MODELVIEW); glLoadIdentity();
     glBindTexture(0, 0);
-    glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE);
+    glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(1));
 }
 
-static u16 hashColor(const char *s) {
-    unsigned h = 5381;
-    while (*s) h = h * 33 + (unsigned char)*s++;
-    return RGB15(7 + (h & 15), 7 + ((h >> 4) & 15), 7 + ((h >> 8) & 15));
-}
-static const char *entryName(int i) { return i == 0 ? "Demo World" : files[i - 1]; }
-
-static void drawMenuList(int sel, int n) {
-    consoleClear();
-    iprintf("\x1b[36m  ROROBLOX  -  Games\x1b[37m\n");
-    iprintf("\x1b[32m  tap a game, tap again to play\x1b[37m\n\n");
-    int first = sel > 16 ? sel - 16 : 0;
-    for (int i = 0; i < 17; i++) {
-        int e = first + i;
-        if (e < n) iprintf(e == sel ? "\x1b[33m> %-28.28s\x1b[37m\n" : "  %-28.28s\n", entryName(e));
-        else iprintf("\n");
-    }
-    iprintf("\x1b[36mA/tap play   SELECT rescan\x1b[37m\n");
-    iprintf("\x1b[32m/Roroblox/*.rbxlx on SD\x1b[37m");
-}
+static u16 *sfb;
+static int subDirty;
+static void subFlush(void) { dmaCopy(sbuf, sfb, sizeof sbuf); subDirty = 0; }
+static int inRect(int x, int y, int rx, int ry, int rw, int rh) { return x >= rx && x < rx + rw && y >= ry && y < ry + rh; }
+static float lerp(float a, float b, float t) { return a + (b - a) * t; }
 
 int main(void) {
     videoSetMode(MODE_0_3D);
+    videoSetModeSub(MODE_5_2D);
+    vramSetBankC(VRAM_C_SUB_BG);
+    int sbg = bgInitSub(3, BgType_Bmp16, BgSize_B16_256x256, 0, 0);
+    sfb = bgGetGfxPtr(sbg);
     lcdMainOnTop();
     glInit();
     glEnable(GL_TEXTURE_2D);
-    glClearColor(3, 5, 14, 31);
     glClearPolyID(63);
     glClearDepth(0x7FFF);
-    initTexture();
-    consoleDemoInit();
-    setBrightness(3, 16);   // start fully white
+    initTables();
+    initTextures();
+    setTime(14);
+    setBrightness(3, 16);
+    keysSetRepeat(18, 6);
 
     int fatOk = fatInitDefault();
     if (fatOk) scanFiles();
 
     int state = 0, sel = 0, frame = 0, mframe = 0, menuDirty = 1;
-    float yaw = 0, pitch = 0.5f, facing = 0, walk = 0, scroll = 0, spin = 0;
-    int onGround = 0, lastTx = 0, lastTy = 0, blink = -1;
+    float yaw = 0, pitch = 0.5f, facing = 0, walk = 0, scroll = 0, spin = 0, dist = 2.2f, swingAmp = 0, tfacing = 0;
+    int onGround = 0, lastTx = 0, lastTy = 0, blink = -1, dragging = 0, menuDrag = 0, menuTy = 0, landT = 0, lastLog = -1, lastHp = -1;
+    Pose pose = {0, 0, 0, 0, 0, 0};
     touchPosition t;
 
     while (1) {
         scanKeys();
-        int down = keysDown(), held = keysHeld();
+        int down = keysDown(), held = keysHeld(), rep = keysDownRepeat();
         touchRead(&t);
 
-        if (state == 0) {                                  // ---------- splash
+        if (state == 0) {                                  // ================= splash
             int fade = 16 - (frame * 16) / 60;
             setBrightness(3, fade > 0 ? fade : 0);
             spin += 0.03f;
             render3dBase();
+            hudBegin(); glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(1));
+            hudGrad(0, 192, RGB15(2, 5, 16), RGB15(8, 16, 26), -90);
+            render3dBase();
             gluLookAt(0, 0, 6, 0, 0, 0, 0, 1, 0);
-            for (int i = 0; i < 5; i++) {                  // floating blocks
+            for (int i = 0; i < 5; i++) {
                 float a = spin + i * 1.2566f;
                 glPushMatrix();
                 glTranslatef(cosf(a) * 3.6f, sinf(a * 1.3f) * 2.2f, -2.0f);
                 glRotatef(a * 57.3f, 1, 1, 0);
-                box(-0.35f, -0.35f, -0.35f, 0.35f, 0.35f, 0.35f, hashColor(i == 0 ? "a" : i == 1 ? "bb" : i == 2 ? "ccc" : i == 3 ? "dddd" : "eeeee"));
+                glBindTexture(0, texStud);
+                box(-0.35f, -0.35f, -0.35f, 0.35f, 0.35f, 0.35f, hashColor16(i == 0 ? "a" : i == 1 ? "bb" : i == 2 ? "ccc" : i == 3 ? "dddd" : "eeeee"));
                 glPopMatrix(1);
             }
-            drawIcon(0, 1.0f, 1.5f, sinf(spin * 2) * 25, 0);
-            drawTitle(0.06f, -1.34f, 0.19f, RGB15(2, 2, 6), -0.05f);   // shadow
-            drawTitle(0, -1.28f, 0.19f, RGB15(31, 31, 31), 0);
+            drawIcon(0, 0.9f, 1.4f, sinf(spin * 2) * 25, 0);
+            hudBegin(); glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(3));
+            hudTextC(128, 140, "ROROBLOX", RGB15(31, 31, 31), RGB15(1, 2, 6), 3);
             if (frame > 60) {
                 int b = (frame / 30) & 1;
-                if (b != blink) {
-                    blink = b;
-                    consoleClear();
-                    if (b) iprintf("\n\n\n\n\n\n\n\n\n\n\n\x1b[33m  Press the screen or A\n          to start\x1b[37m");
-                    else iprintf("\n\n\n\n\n\n\n\n\n\n\n\n\n\n  Roroblox for DSi");
-                }
-                if ((down & KEY_A) || (down & KEY_TOUCH)) { state = 1; menuDirty = 1; mframe = 0; consoleClear(); }
-            }
-        } else if (state == 1) {                           // ---------- menu
+                if (b != blink || frame == 61) { blink = b; uiSplash(b); subDirty = 1; }
+                if ((down & KEY_A) || (down & KEY_TOUCH)) { state = 1; menuDirty = 1; mframe = 0; }
+            } else if (frame == 0) { uiSplash(0); subDirty = 1; }
+        } else if (state == 1) {                           // ================= menu
             int n = nfiles + 1;
-            if (down & KEY_UP)   { sel = (sel + n - 1) % n; menuDirty = 1; }
-            if (down & KEY_DOWN) { sel = (sel + 1) % n; menuDirty = 1; }
+            if (rep & KEY_UP)   { sel = (sel + n - 1) % n; menuDirty = 1; }
+            if (rep & KEY_DOWN) { sel = (sel + 1) % n; menuDirty = 1; }
             if (down & KEY_SELECT && fatOk) { scanFiles(); n = nfiles + 1; if (sel >= n) sel = 0; menuDirty = 1; }
             int play = down & KEY_A;
-            if (down & KEY_TOUCH) {
-                int row = t.py / 8 - 3, first = sel > 16 ? sel - 16 : 0;
-                if (row >= 0 && row < 17 && first + row < n) {
-                    int e = first + row;
-                    if (e == sel) play = 1; else { sel = e; menuDirty = 1; }
+            if (down & KEY_TOUCH) { menuDrag = 0; menuTy = t.py; }
+            if ((held & KEY_TOUCH) && !menuDrag && abs(t.py - menuTy) > 18) {
+                if (t.py < menuTy) sel = (sel + 1) % n; else sel = (sel + n - 1) % n;
+                menuTy = t.py; menuDrag = 1; menuDirty = 1;
+            }
+            if ((keysUp() & KEY_TOUCH) && !menuDrag) {
+                int first = menuFirst(sel);
+                for (int i = 0; i < 3; i++) {
+                    int e = first + i, y = MENU_CARD_Y(i);
+                    if (e >= n) break;
+                    if (inRect(lastTx, lastTy, 6, y, 244, 42)) {
+                        if (e == sel) play = 1; else { sel = e; menuDirty = 1; }
+                    }
                 }
             }
+            if (held & KEY_TOUCH) { lastTx = t.px; lastTy = t.py; }
             if (play) {
-                consoleClear();
-                iprintf("\n\n\n\n\n\n\n\n\n\n\n\x1b[33m        Loading...\x1b[37m");
+                sGrad(0, 0, 256, 192, 238, 245, 252, 188, 211, 238);
+                sTextC(128, 90, "Loading...", C16(30, 80, 160), WHITE16, 2);
+                subFlush();
                 nparts = 0; nlog = 0;
                 if (sel == 0) { strcpy(placeName, "Demo World"); freeScripts(); defaultWorld(); addLog("Demo world loaded"); }
                 else loadPlace(files[sel - 1]);
                 luaStart();
-                px = spawnX; py = spawnY; pz = spawnZ; vy = 0; yaw = 0; pitch = 0.5f;
-                plHealth = 100; plWalk = 16; plJump = 50; needRespawn = 0;
-                consoleClear();
-                state = 2; frame = 0;
+                px = spawnX; py = spawnY; pz = spawnZ; vy = 0; yaw = 0; pitch = 0.5f; dist = 2.2f;
+                plHealth = 100; plWalk = 16; plJump = 50; needRespawn = 0; sitting = 0; seatCool = 0;
+                msgTimer = 0; memset(pts, 0, sizeof pts);
+                lastLog = -1; state = 2; frame = 0; swingAmp = 0; landT = 0;
                 continue;
             }
-            if (menuDirty) { drawMenuList(sel, n); menuDirty = 0; }
+            if (menuDirty) { uiMenu(sel, n); subDirty = 1; menuDirty = 0; }
 
-            // top screen: Roblox-style carousel of games
             mframe++;
             scroll += (sel - scroll) * 0.2f;
             render3dBase();
+            hudBegin(); glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(1));
+            hudGrad(0, 192, RGB15(4, 9, 22), RGB15(11, 20, 30), -90);
+            render3dBase();
             gluLookAt(0, 0, 6, 0, 0, 0, 0, 1, 0);
-            drawTitle(0.04f, 3.34f, 0.13f, RGB15(2, 2, 6), -0.05f);
-            drawTitle(0, 3.4f, 0.13f, RGB15(31, 31, 31), 0);
             for (int i = 0; i < n; i++) {
                 float dd = i - scroll, ad = fabsf(dd);
                 if (ad > 2.6f) continue;
                 int isel = (i == sel);
                 glPushMatrix();
-                glTranslatef(dd * 2.5f, -0.2f, -ad * 0.7f);
+                glTranslatef(dd * 2.5f, 0.1f, -ad * 0.7f);
                 glRotatef(-dd * 22.0f, 0, 1, 0);
                 float s = isel ? 1.12f : 0.9f;
-                quad(-1.0f * s - 0.07f, -1.2f * s - 0.07f, 1.0f * s + 0.07f, 1.2f * s + 0.07f, -0.03f,
-                     isel ? RGB15(31, 28, 6) : RGB15(6, 8, 14));
-                quad(-1.0f * s, -1.2f * s, 1.0f * s, 1.2f * s, 0, i == 0 ? RGB15(10, 18, 31) : hashColor(entryName(i)));
-                quad(-1.0f * s, -1.2f * s, 1.0f * s, -0.7f * s, 0.01f, RGB15(3, 4, 9));
-                drawIcon(0, 0.25f * s, 0.62f * s, isel ? sinf(mframe * 0.06f) * 20 : 0, 0.03f);
+                glBegin(GL_QUADS);
+                glColor(isel ? RGB15(31, 24, 4) : RGB15(5, 8, 14));
+                glVertex3f(-s - 0.07f, 1.1f * s + 0.07f, -0.03f); glVertex3f(s + 0.07f, 1.1f * s + 0.07f, -0.03f);
+                glVertex3f(s + 0.07f, -1.1f * s - 0.07f, -0.03f); glVertex3f(-s - 0.07f, -1.1f * s - 0.07f, -0.03f);
+                glColor(i == 0 ? RGB15(10, 18, 31) : hashColor16(entryName(i)));
+                glVertex3f(-s, 1.1f * s, 0); glVertex3f(s, 1.1f * s, 0); glVertex3f(s, -1.1f * s, 0); glVertex3f(-s, -1.1f * s, 0);
+                glEnd();
+                drawIcon(0, 0.1f * s, 0.62f * s, isel ? sinf(mframe * 0.06f) * 20 : 0, 0.03f);
                 glPopMatrix(1);
             }
-        } else {                                           // ---------- game
-            if (down & KEY_TOUCH) { lastTx = t.px; lastTy = t.py; }
-            if (held & KEY_TOUCH) {
-                yaw   -= (t.px - lastTx) * 0.02f;
-                pitch += (t.py - lastTy) * 0.015f;
-                lastTx = t.px; lastTy = t.py;
+            hudBegin(); glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(3));
+            hudTextC(128, 10, "ROROBLOX", RGB15(31, 31, 31), RGB15(1, 2, 6), 2);
+            char nm[32]; strncpy(nm, entryName(sel), 24); nm[24] = 0;
+            char *dot = strrchr(nm, '.'); if (dot && sel > 0) *dot = 0;
+            hudTextC(128, 156, nm, RGB15(31, 31, 31), RGB15(1, 2, 6), strlen(nm) > 14 ? 1 : 2);
+            hudTextC(128, 176, sel == 0 ? "Built-in sample" : "Press A or tap PLAY", RGB15(24, 28, 31), RGB15(1, 2, 6), 1);
+        } else {                                           // ================= game
+            int pad = 0;
+            if (down & KEY_TOUCH) {
+                lastTx = t.px; lastTy = t.py; dragging = inRect(t.px, t.py, 6, 44, 244, 56);
+                if (inRect(t.px, t.py, 6, 162, 58, 26)) { luaStop(); freeScripts(); state = 1; menuDirty = 1; continue; }
+                if (inRect(t.px, t.py, 68, 162, 80, 26)) needRespawn = 1;
+                if (inRect(t.px, t.py, 152, 162, 46, 26)) { dist += 0.4f; if (dist > 5) dist = 5; }
+                if (inRect(t.px, t.py, 202, 162, 48, 26)) { dist -= 0.4f; if (dist < 1.2f) dist = 1.2f; }
             }
+            if ((held & KEY_TOUCH) && dragging) {
+                yaw -= (t.px - lastTx) * 0.02f; pitch += (t.py - lastTy) * 0.015f;
+                lastTx = t.px; lastTy = t.py; pad = 1;
+            }
+            if (!(held & KEY_TOUCH)) dragging = 0;
+            (void)pad;
             if (held & KEY_L) yaw += 0.05f;
             if (held & KEY_R) yaw -= 0.05f;
+            if (held & KEY_X) { dist -= 0.04f; if (dist < 1.2f) dist = 1.2f; }
+            if (held & KEY_Y) { dist += 0.04f; if (dist > 5) dist = 5; }
             if (pitch < -0.1f) pitch = -0.1f;
             if (pitch > 1.3f)  pitch = 1.3f;
 
@@ -882,50 +1587,80 @@ int main(void) {
             float sy = sinf(yaw), cy = cosf(yaw);
             float mx = -sy * fwd + cy * str, mz = -cy * fwd - sy * str;
             float ml = sqrtf(mx * mx + mz * mz);
-            if (ml > 0) { mx /= ml; mz /= ml; facing = atan2f(mx, mz) * 57.2958f; walk += 0.35f; }
-            else walk = 0;
-            float spd = SPD * (plWalk / 16.0f);
-            float dx = mx * spd, dz = mz * spd;
+            if (seatCool > 0) seatCool--;
 
             refreshNear();
-            if (dx != 0) {
-                float nx = px + dx;
-                if (!hits(nx, py, pz)) px = nx;
-                else if (onGround && !hits(nx, py + STEP, pz)) { px = nx; py += STEP; }
+            if (sitting) {
+                if ((down & KEY_A) || ml > 0) { sitting = 0; vy = JUMP * 0.8f; seatCool = 60; onGround = 0; }
+            } else {
+                if (ml > 0) { mx /= ml; mz /= ml; tfacing = atan2f(mx, mz) * 57.2958f; }
+                float spd = SPD * (plWalk / 16.0f);
+                float dx = mx * spd * (ml > 0), dz = mz * spd * (ml > 0);
+                if (dx != 0) {
+                    float nx = px + dx;
+                    if (!hits(nx, py, pz)) px = nx;
+                    else if (onGround && !hits(nx, py + STEP, pz)) { px = nx; py += STEP; }
+                }
+                if (dz != 0) {
+                    float nz = pz + dz;
+                    if (!hits(px, py, nz)) pz = nz;
+                    else if (onGround && !hits(px, py + STEP, nz)) { pz = nz; py += STEP; }
+                }
+                if ((held & KEY_A) && onGround) { vy = JUMP * (plJump / 50.0f); onGround = 0; }
+                vy -= GRAV; if (vy < -0.5f) vy = -0.5f;
+                float ny = py + vy;
+                if (!hits(px, ny, pz)) { py = ny; onGround = 0; }
+                else { if (vy < -0.12f) landT = 8; if (vy < 0) onGround = 1; vy = 0; }
             }
-            if (dz != 0) {
-                float nz = pz + dz;
-                if (!hits(px, py, nz)) pz = nz;
-                else if (onGround && !hits(px, py + STEP, nz)) { pz = nz; py += STEP; }
-            }
-            if ((held & KEY_A) && onGround) { vy = JUMP * (plJump / 50.0f); onGround = 0; }
-            vy -= GRAV; if (vy < -0.5f) vy = -0.5f;
-            float ny = py + vy;
-            if (!hits(px, ny, pz)) { py = ny; onGround = 0; }
-            else { if (vy < 0) onGround = 1; vy = 0; }
 
+            physicsParts();
             checkTouches();
+            updateEffects();
             luaTick();
+            if (msgTimer > 0) msgTimer--;
             if (py < -40 || (down & KEY_SELECT)) needRespawn = 1;
             if (needRespawn) doRespawn();
-            if (down & KEY_START) {
-                luaStop(); freeScripts();
-                state = 1; menuDirty = 1; consoleClear(); continue;
-            }
+            if (down & KEY_START) { luaStop(); freeScripts(); state = 1; menuDirty = 1; continue; }
 
-            float dist = 2.2f;
+            // ---- animation ----
+            float df = tfacing - facing; while (df > 180) df -= 360; while (df < -180) df += 360;
+            facing += df * 0.3f;
+            float moving = (ml > 0 && !sitting) ? 1.0f : 0.0f;
+            swingAmp = lerp(swingAmp, moving, 0.25f);
+            walk += 0.32f * swingAmp * (plWalk / 16.0f);
+            float sw = sinf(walk) * 48.0f * swingAmp;
+            float tLegL = sw, tLegR = -sw, tArmL = -sw * 0.9f, tArmR = sw * 0.9f, tSpread = 2, tBob = fabsf(sinf(walk)) * 0.04f * swingAmp;
+            float br = sinf(frame * 0.07f);
+            if (swingAmp < 0.2f) { tArmL = tArmR = 0; tSpread = 3 + br * 2.5f; tBob = br * 0.008f; }
+            if (sitting) { tLegL = tLegR = -88; tArmL = tArmR = -22; tSpread = 4; tBob = -0.02f; }
+            else if (!onGround) {
+                if (vy > 0) { tArmL = tArmR = -165; tLegL = -12; tLegR = 10; tSpread = 22; }
+                else { tArmL = tArmR = -25; tLegL = 18; tLegR = -14; tSpread = 55; }
+            } else if (landT > 0) { landT--; tBob = -0.07f; tLegL = tLegR = -10; }
+            float k = 0.35f;
+            pose.legL = lerp(pose.legL, tLegL, k); pose.legR = lerp(pose.legR, tLegR, k);
+            pose.armL = lerp(pose.armL, tArmL, k); pose.armR = lerp(pose.armR, tArmR, k);
+            pose.spread = lerp(pose.spread, tSpread, k); pose.bob = lerp(pose.bob, tBob, 0.4f);
+
+            // ---- render ----
             float cx = px + sy * cosf(pitch) * dist;
             float cyy = py + 0.8f + sinf(pitch) * dist;
             float cz = pz + cy * cosf(pitch) * dist;
             render3dBase();
             gluLookAt(cx, cyy, cz, px, py + 0.7f, pz, 0, 1, 0);
             drawWorld(px, py, pz);
-            drawCharacter(px, py, pz, facing, onGround ? sinf(walk) * 45 : 40);
-            if ((frame % 8) == 0) drawBottomHud();
+            drawCharacter(px, py, pz, facing, &pose);
+            drawParticles(yaw);
+            drawGameHud();
+
+            if ((frame % 20) == 0 || nlog != lastLog || (int)plHealth != lastHp || (down & KEY_TOUCH)) {
+                uiGame(nlog); subDirty = 1; lastLog = nlog; lastHp = (int)plHealth;
+            }
         }
 
         glFlush(0);
         swiWaitForVBlank();
+        if (subDirty) subFlush();
         frame++;
     }
     return 0;
