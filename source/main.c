@@ -38,10 +38,11 @@ typedef struct {
     float trans, vy, rs, rc;
     float rot[9];
     u16 col;
-    u8 shape, solid, vis, listen, touching, stud, rotated, yawonly, anchored, asleep, seat;
+    u8 shape, solid, vis, listen, touching, stud, rotated, yawonly, anchored, asleep, seat, model;
     char name[24];
 } Part;
-typedef struct { char *src; int part; } Script;
+typedef struct { char *src; int part; int model; } Script;
+typedef struct { char name[24]; int parent; u8 alive; } Model;
 typedef struct { int part, kind; } Emitter;
 typedef struct { float x, y, z, vx, vy, vz; short life; u16 col; float size; } Particle;
 
@@ -51,6 +52,17 @@ static Script scripts[MAXS];
 static int  nscripts;
 static Emitter emit[MAXFX];
 static int  nemit;
+static Model models[64];
+static int  nmodels = 1;                 // index 0 = Workspace
+static struct { char name[16]; char val[12]; } stats[4];
+static int  nstats, jumpReq;
+static u16  limbCol[6];
+static const u16 LIMB_DEFAULT[6] = { RGB15(30, 25, 6), RGB15(1, 13, 21), RGB15(30, 25, 6), RGB15(30, 25, 6), RGB15(9, 18, 9), RGB15(9, 18, 9) };
+static int inModel(int m, int anc) {
+    if (anc == 0) return 1;
+    for (int g = 0; m > 0 && g < 70; g++) { if (m == anc) return 1; m = models[m].parent; }
+    return 0;
+}
 static Particle pts[MAXPT];
 static char files[MAXF][64];
 static int  fkb[MAXF];
@@ -319,8 +331,8 @@ static void uiMenu(int sel, int n) {
         char *dot = strrchr(nm, '.'); if (dot && e > 0) *dot = 0;
         sText(52, y + 9, nm, C16(20, 45, 95), 1); sText(53, y + 9, nm, C16(20, 45, 95), 1);
         char sub[40];
-        if (e == 0) snprintf(sub, sizeof sub, "Built-in sample place");
-        else snprintf(sub, sizeof sub, "%d KB  place file", entryKB(e));
+        if (e == 0) snprintf(sub, sizeof sub, "Built-in sample");
+        else snprintf(sub, sizeof sub, "%d KB place", entryKB(e));
         sText(52, y + 23, sub, C16(110, 122, 148), 1);
         if (s) sBtn(192, y + 8, 50, 26, "PLAY", 1);
     }
@@ -332,7 +344,7 @@ static void uiMenu(int sel, int n) {
     sText(250 - sTextW(pg, 1), 180, pg, C16(255, 210, 90), 1);
 }
 
-static void uiGame(int logN) {
+static void uiGame(int logN, float dist) {
     sGrad(0, 0, 256, 192, 44, 50, 64, 22, 25, 33);
     sGrad(0, 0, 256, 22, 76, 146, 226, 30, 86, 162);
     sIcon(4, 3, 16);
@@ -350,10 +362,17 @@ static void uiGame(int logN) {
     sRRect(6, 44, 244, 56, C16(14, 16, 22));
     sRRect(8, 46, 240, 52, C16(38, 70, 120));
     sGrad(9, 47, 238, 24, 58, 100, 168, 44, 80, 136);
-    sTextC(128, 52, "< CAMERA >", WHITE16, C16(20, 40, 80), 2);
-    sTextC(128, 74, "drag the stylus to look", C16(205, 222, 250), C16(25, 45, 90), 1);
+    sTextC(112, 52, "< CAMERA >", WHITE16, C16(20, 40, 80), 2);
+    sTextC(112, 74, "drag the stylus to look", C16(205, 222, 250), C16(25, 45, 90), 1);
     char pos[40]; snprintf(pos, sizeof pos, "x %d  y %d  z %d", (int)(px / S), (int)(py / S), (int)(pz / S));
-    sTextC(128, 86, pos, C16(255, 225, 120), C16(25, 45, 90), 1);
+    sTextC(112, 86, pos, C16(255, 225, 120), C16(25, 45, 90), 1);
+    // zoom slider (the DS touchscreen has one touch point, so no pinch gesture)
+    sRRect(220, 48, 26, 48, C16(14, 34, 78));
+    sText(229, 50, "+", WHITE16, 1);
+    sText(229, 86, "-", WHITE16, 1);
+    sRect(232, 60, 2, 25, C16(150, 180, 230));
+    float zq = (dist - 1.2f) / 3.8f; if (zq < 0) zq = 0; if (zq > 1) zq = 1;
+    sRRect(226, 58 + (int)(zq * 24), 14, 6, C16(255, 210, 90));
     // output panel
     sRRect(6, 104, 244, 54, C16(10, 12, 16));
     sRect(8, 106, 240, 50, C16(22, 25, 32));
@@ -369,17 +388,11 @@ static void uiGame(int logN) {
 
 
 // -------------------------------------------------------------- textures ----
-static u16 tex_icon[1024], tex_stud[256], tex_face[1024];
-static int texIcon, texStud, texFace;
+static u16 tex_stud[256];
+static int texStud;
 
 static void initTextures(void) {
     vramSetBankA(VRAM_A_TEXTURE);
-    for (int i = 0; i < 1024; i++) {
-        u8 b = ICON_PIX[i >> 1];
-        int ix = (i & 1) ? (b & 15) : (b >> 4);
-        tex_icon[i] = (ix == 15) ? 0 : (ICON_PAL[ix] | 0x8000);
-    }
-    // classic stud tile (grey, tinted by the part color)
     for (int y = 0; y < 16; y++)
         for (int x = 0; x < 16; x++) {
             float dx = x - 7.5f, dy = y - 7.5f, d = dx * dx + dy * dy;
@@ -388,22 +401,8 @@ static void initTextures(void) {
             if (d < 30.0f && d > 17.0f) v = 21;
             tex_stud[y * 16 + x] = RGB15(v, v, v) | 0x8000;
         }
-    // smiley face
-    for (int i = 0; i < 1024; i++) tex_face[i] = RGB15(31, 27, 6) | 0x8000;
-    for (int y = 9; y <= 14; y++) for (int x = 10; x <= 11; x++) { tex_face[y * 32 + x] = RGB15(2, 2, 2) | 0x8000; tex_face[y * 32 + x + 10] = RGB15(2, 2, 2) | 0x8000; }
-    for (int x = 8; x <= 23; x++) {
-        float d = (x - 15.5f) / 8.0f;
-        int y = (int)(18 + 5 * (1 - d * d));
-        tex_face[y * 32 + x] = RGB15(2, 2, 2) | 0x8000;
-        tex_face[(y + 1) * 32 + x] = RGB15(2, 2, 2) | 0x8000;
-    }
-    tex_face[17 * 32 + 8] = tex_face[17 * 32 + 23] = RGB15(2, 2, 2) | 0x8000;
-    glGenTextures(1, &texIcon);  glBindTexture(0, texIcon);
-    glTexImage2D(0, 0, GL_RGB, TEXTURE_SIZE_32, TEXTURE_SIZE_32, 0, TEXGEN_TEXCOORD, tex_icon);
     glGenTextures(1, &texStud);  glBindTexture(0, texStud);
-    glTexImage2D(0, 0, GL_RGB, TEXTURE_SIZE_16, TEXTURE_SIZE_16, 0, TEXGEN_TEXCOORD | GL_TEXTURE_WRAP_S | GL_TEXTURE_WRAP_T, tex_stud);
-    glGenTextures(1, &texFace);  glBindTexture(0, texFace);
-    glTexImage2D(0, 0, GL_RGB, TEXTURE_SIZE_32, TEXTURE_SIZE_32, 0, TEXGEN_TEXCOORD, tex_face);
+    glTexImage2D(0, 0, GL_RGBA, TEXTURE_SIZE_16, TEXTURE_SIZE_16, 0, TEXGEN_TEXCOORD | GL_TEXTURE_WRAP_S | GL_TEXTURE_WRAP_T, tex_stud);
     glBindTexture(0, 0);
 }
 
@@ -471,7 +470,7 @@ static void setTime(float h) {
 }
 
 static void defaultWorld(void) {
-    nparts = 0; nemit = 0;
+    nparts = 0; nemit = 0; nmodels = 1;
     int b = addPart(0, -2, 0, 512, 4, 512, RGB15(10, 20, 8)); if (b >= 0) strcpy(parts[b].name, "Baseplate");
     for (int i = 0; i < 8; i++) addPart(14 + i * 4, 1 + i * 2, 0, 4, 2 + i * 4, 8, RGB15(20 - i, 8 + i * 2, 25));
     addPart(-20, 3, 10, 10, 6, 10, RGB15(31, 12, 6));
@@ -501,7 +500,7 @@ static void defaultWorld(void) {
             "  lava.Color = Color3.fromRGB(255, 60 + (t % 4) * 30, 0)\n"
             "  wait(0.3)\n"
             "end\n";
-        scripts[nscripts].src = strdup(d); scripts[nscripts].part = -1; nscripts++;
+        scripts[nscripts].src = strdup(d); scripts[nscripts].part = -1; scripts[nscripts].model = 0; nscripts++;
     }
 }
 
@@ -561,7 +560,7 @@ static int shapeOfClass(const char *cls, int *seat, int *spawn) {
 
 static void parseXml(const char *buf) {
     const char *p = buf;
-    int stack[64], d = 0;
+    int stack[64], cont[64], d = 0;
     while (1) {
         const char *it = strstr(p, "<Item class=\"");
         const char *cl = strstr(p, "</Item>");
@@ -571,6 +570,15 @@ static void parseXml(const char *buf) {
         const char *pe = strstr(it, "</Properties>");
         if (!pe) break;
         int idx = -1, seat, spawn;
+        int pc = (d > 0 && d - 1 < 64) ? cont[d - 1] : 0, myc = pc;
+        if (ISCLS("Model") || ISCLS("Folder")) {
+            if (nmodels < 64) {
+                Model *mo = &models[nmodels]; strcpy(mo->name, "Model"); mo->parent = pc; mo->alive = 1;
+                const char *nm = valOf(it, pe, "name=\"Name\"");
+                if (nm) { int i = 0; while (nm[i] && nm[i] != '<' && i < 23) { mo->name[i] = nm[i]; i++; } mo->name[i] = 0; }
+                myc = nmodels++;
+            }
+        } else if (ISCLS("Workspace")) myc = 0;
         int shape = shapeOfClass(cls, &seat, &spawn);
         int par = (d > 0 && d - 1 < 64) ? stack[d - 1] : -1;
         if (shape >= 0 && nparts < MAXP) {
@@ -615,7 +623,7 @@ static void parseXml(const char *buf) {
                     const char *ts = valOf(it, pe, "name=\"TopSurface\"");
                     if (!ts) ts = valOf(it, pe, "name=\"topSurface\"");
                     if (ts) q->stud = atoi(ts) == 3;
-                    q->seat = seat;
+                    q->seat = seat; q->model = pc;
                     if (spawn) { spawnX = x * S; spawnY = (y + sy * 0.5f + 3) * S; spawnZ = z * S; }
                     idx = n;
                 }
@@ -628,7 +636,7 @@ static void parseXml(const char *buf) {
                 int len = (int)(ce - (cd + 9));
                 if (len > MAXSRC) len = MAXSRC;
                 char *s = (char *)malloc(len + 1);
-                if (s) { memcpy(s, cd + 9, len); s[len] = 0; scripts[nscripts].src = s; scripts[nscripts].part = par; nscripts++; }
+                if (s) { memcpy(s, cd + 9, len); s[len] = 0; scripts[nscripts].src = s; scripts[nscripts].part = par; scripts[nscripts].model = pc; nscripts++; }
             }
         } else if ((ISCLS("Fire") || ISCLS("Smoke") || ISCLS("Sparkles")) && par >= 0 && nemit < MAXFX) {
             emit[nemit].part = par; emit[nemit].kind = ISCLS("Fire") ? 1 : ISCLS("Smoke") ? 2 : 3; nemit++;
@@ -636,7 +644,7 @@ static void parseXml(const char *buf) {
             const char *tod = valOf(it, pe, "name=\"TimeOfDay\"");
             if (tod) setTime((float)atoi(tod));
         }
-        if (d < 64) stack[d] = idx;
+        if (d < 64) { stack[d] = idx; cont[d] = myc; }
         d++;
         p = pe + 13;
     }
@@ -647,7 +655,7 @@ static void loadPlace(const char *name) {
     snprintf(path, sizeof path, "/Roroblox/%s", name);
     strncpy(placeName, name, 63); placeName[63] = 0;
     freeScripts();
-    nparts = 0; nlog = 0; nemit = 0;
+    nparts = 0; nlog = 0; nemit = 0; nmodels = 1;
     spawnX = 0; spawnY = 5 * S; spawnZ = 0;
     setTime(14);
     FILE *f = fopen(path, "rb");
@@ -716,6 +724,7 @@ static void updateEffects(void) {
 static lua_State *L;
 static const char PRELUDE[] =
 "local cache, sigs, handlers, sched, diedH = {}, {}, {}, {}, {}\n"
+"local RunService, wrap, container, part\n"
 "local now = 0\n"
 "local dummy\n"
 "dummy = setmetatable({}, {__index = function() return dummy end, __newindex = function() end, __call = function() return dummy end})\n"
@@ -743,6 +752,9 @@ static const char PRELUDE[] =
 "      if not ok then __log(tostring(err)) end\n"
 "    end\n"
 "  end\n"
+"  if RunService then\n"
+"    RunService.Stepped._tick(dt); RunService.Heartbeat._tick(dt); RunService.RenderStepped._tick(dt)\n"
+"  end\n"
 "end\n"
 "function print(...)\n"
 "  local t = {}\n"
@@ -758,12 +770,22 @@ static const char PRELUDE[] =
 "function time() return now end\n"
 "typeof = type\n"
 "os = {time = function() return math.floor(now) end, clock = function() return now end}\n"
+"unpack = table.unpack\n"
+"function math.clamp(x, a, b) if x < a then return a elseif x > b then return b end return x end\n"
+"function math.round(x) return math.floor(x + 0.5) end\n"
+"function math.sign(x) if x > 0 then return 1 elseif x < 0 then return -1 end return 0 end\n"
 "function table.find(t, v) for i, x in ipairs(t) do if x == v then return i end end end\n"
 "Vector3 = {}\n"
 "Vector3.__index = function(t, k)\n"
 "  if k == \"Magnitude\" then return math.sqrt(t.X * t.X + t.Y * t.Y + t.Z * t.Z) end\n"
+"  if k == \"Unit\" then\n"
+"    local m = math.sqrt(t.X * t.X + t.Y * t.Y + t.Z * t.Z); if m == 0 then m = 1 end\n"
+"    return Vector3.new(t.X / m, t.Y / m, t.Z / m)\n"
+"  end\n"
 "  return Vector3[k]\n"
 "end\n"
+"function Vector3.Dot(a, b) return a.X * b.X + a.Y * b.Y + a.Z * b.Z end\n"
+"function Vector3.Cross(a, b) return Vector3.new(a.Y * b.Z - a.Z * b.Y, a.Z * b.X - a.X * b.Z, a.X * b.Y - a.Y * b.X) end\n"
 "function Vector3.new(x, y, z) return setmetatable({X = x or 0, Y = y or 0, Z = z or 0}, Vector3) end\n"
 "Vector3.__add = function(a, b) return Vector3.new(a.X + b.X, a.Y + b.Y, a.Z + b.Z) end\n"
 "Vector3.__sub = function(a, b) return Vector3.new(a.X - b.X, a.Y - b.Y, a.Z - b.Z) end\n"
@@ -797,28 +819,34 @@ static const char PRELUDE[] =
 "  local v = Vector3.new(x, y, z)\n"
 "  return {X = v.X, Y = v.Y, Z = v.Z, Position = v}\n"
 "end\n"
-"local function sig(i)\n"
-"  local s = sigs[i]\n"
-"  if s then return s end\n"
-"  s = {}\n"
-"  handlers[i] = {}\n"
-"  s.Connect = function(self, fn)\n"
-"    table.insert(handlers[i], fn)\n"
+"local function sig(i, name)\n"
+"  sigs[name] = sigs[name] or {}\n"
+"  handlers[name] = handlers[name] or {}\n"
+"  local sg = sigs[name][i]\n"
+"  if sg then return sg end\n"
+"  sg = {}\n"
+"  handlers[name][i] = {}\n"
+"  sg.Connect = function(self, fn)\n"
+"    local list = handlers[name][i]\n"
+"    table.insert(list, fn)\n"
 "    __listen(i)\n"
-"    return {Disconnect = function() end}\n"
+"    return {Disconnect = function() for k, f in ipairs(list) do if f == fn then table.remove(list, k) break end end end}\n"
 "  end\n"
-"  s.connect = s.Connect\n"
-"  s.Wait = function() wait(0.1) end\n"
-"  sigs[i] = s\n"
-"  return s\n"
+"  sg.connect = sg.Connect\n"
+"  sg.Wait = function() wait(0.1) end\n"
+"  sigs[name][i] = sg\n"
+"  return sg\n"
 "end\n"
-"function __fire(i)\n"
-"  local hs = handlers[i]\n"
+"local function fire(name, i)\n"
+"  local hs = handlers[name] and handlers[name][i]\n"
 "  if hs then for _, fn in ipairs(hs) do spawn(fn, __root) end end\n"
 "end\n"
+"function __fire(i) fire(\"Touched\", i) end\n"
+"function __leave(i) fire(\"TouchEnded\", i) end\n"
 "local VEC = {Position = true, Size = true}\n"
 "local METH = {\n"
 "  Destroy = function(self) __set(self.__i, \"Destroy\") end,\n"
+"  Clone = function(self) local j = __clone(self.__i); if j then return part(j) end end,\n"
 "  IsA = function(self, c) return c == \"BasePart\" or c == \"Part\" or c == \"Instance\" end,\n"
 "  FindFirstChild = function() return nil end,\n"
 "  GetChildren = function() return {} end,\n"
@@ -826,8 +854,8 @@ static const char PRELUDE[] =
 "local PartMT = {}\n"
 "function PartMT.__index(t, k)\n"
 "  local i = rawget(t, \"__i\")\n"
-"  if k == \"Touched\" then return sig(i) end\n"
-"  if k == \"Parent\" then return workspace end\n"
+"  if k == \"Touched\" or k == \"TouchEnded\" then return sig(i, k) end\n"
+"  if k == \"Parent\" then return container(__pparent(i)) end\n"
 "  if k == \"ClassName\" then return \"Part\" end\n"
 "  if METH[k] then return METH[k] end\n"
 "  if VEC[k] then return Vector3.new(__get(i, k)) end\n"
@@ -842,28 +870,85 @@ static const char PRELUDE[] =
 "  elseif k == \"Color\" then __set(i, k, v.R, v.G, v.B)\n"
 "  elseif k == \"BrickColor\" then __set(i, \"Color\", v.Color.R, v.Color.G, v.Color.B)\n"
 "  elseif k == \"Parent\" then\n"
+"    local m = 0\n"
+"    if type(v) == \"table\" and rawget(v, \"__m\") then m = rawget(v, \"__m\") end\n"
+"    __psetparent(i, m)\n"
 "  else __set(i, k, v) end\n"
 "end\n"
-"local function part(i)\n"
+"function part(i)\n"
 "  local p = cache[i]\n"
 "  if not p then p = setmetatable({__i = i}, PartMT); cache[i] = p end\n"
 "  return p\n"
 "end\n"
-"workspace = setmetatable({Name = \"Workspace\"}, {__index = function(t, k)\n"
+"workspace = setmetatable({Name = \"Workspace\", ClassName = \"Workspace\"}, {__index = function(t, k)\n"
 "  if k == \"FindFirstChild\" or k == \"WaitForChild\" then\n"
-"    return function(self, n) local i = __find(n); if i then return part(i) end end\n"
+"    return function(self, n)\n"
+"      local kind, i = __child(0, n)\n"
+"      if kind then return wrap(kind, i) end\n"
+"      local j = __find(n); if j then return part(j) end\n"
+"    end\n"
 "  end\n"
 "  if k == \"GetChildren\" then\n"
-"    return function() local r = {}; for i = 1, __count() do r[#r + 1] = part(i) end; return r end\n"
+"    return function() local r, l = {}, __children(0); for x = 1, #l, 2 do r[#r + 1] = wrap(l[x], l[x + 1]) end; return r end\n"
 "  end\n"
-"  local i = __find(k)\n"
-"  if i then return part(i) end\n"
+"  if k == \"IsA\" then return function(self, c) return c == \"Workspace\" or c == \"Instance\" end end\n"
+"  local kind, i = __child(0, k)\n"
+"  if kind then return wrap(kind, i) end\n"
+"  local j = __find(k); if j then return part(j) end\n"
 "end})\n"
+"function wrap(kind, idx) if kind == 1 then return part(idx) elseif kind == 2 then return container(idx) end end\n"
+"local ccache = {}\n"
+"local METHM = {\n"
+"  FindFirstChild = function(self, n) local kind, i = __child(rawget(self, \"__m\"), n); if kind then return wrap(kind, i) end end,\n"
+"  GetChildren = function(self) local r, l = {}, __children(rawget(self, \"__m\")); for x = 1, #l, 2 do r[#r + 1] = wrap(l[x], l[x + 1]) end; return r end,\n"
+"  MoveTo = function(self, v)\n"
+"    local m = rawget(self, \"__m\"); local cx, cy, cz = __mcenter(m)\n"
+"    __mmove(m, v.X - cx, v.Y - cy, v.Z - cz)\n"
+"  end,\n"
+"  Destroy = function(self) __mdestroy(rawget(self, \"__m\")) end,\n"
+"  IsA = function(self, c) return c == \"Model\" or c == \"Folder\" or c == \"Instance\" end,\n"
+"}\n"
+"local ContMT = {}\n"
+"function ContMT.__index(t, k)\n"
+"  local mi = rawget(t, \"__m\")\n"
+"  if k == \"Name\" then return __mname(mi) end\n"
+"  if k == \"Parent\" then return container(__mparent(mi)) end\n"
+"  if k == \"ClassName\" then return \"Model\" end\n"
+"  if METHM[k] then return METHM[k] end\n"
+"  local kids = rawget(t, \"__kids\"); if kids and kids[k] then return kids[k] end\n"
+"  local kind, i = __child(mi, k); if kind then return wrap(kind, i) end\n"
+"end\n"
+"local playerRef\n"
+"function ContMT.__newindex(t, k, v)\n"
+"  local mi = rawget(t, \"__m\")\n"
+"  if k == \"Name\" then __msetname(mi, tostring(v))\n"
+"  elseif k == \"Parent\" then\n"
+"    local m = 0\n"
+"    if type(v) == \"table\" and rawget(v, \"__m\") then m = rawget(v, \"__m\") end\n"
+"    __msetparent(mi, m)\n"
+"    if v == playerRef then playerRef[__mname(mi)] = t end\n"
+"  end\n"
+"end\n"
+"function container(mi)\n"
+"  if mi == 0 then return workspace end\n"
+"  local c = ccache[mi]\n"
+"  if not c then c = setmetatable({__m = mi}, ContMT); ccache[mi] = c end\n"
+"  return c\n"
+"end\n"
 "local hum = setmetatable({Name = \"Humanoid\", ClassName = \"Humanoid\", Died = {\n"
 "  Connect = function(self, fn) diedH[#diedH + 1] = fn; return {Disconnect = function() end} end}}, {\n"
 "  __index = function(t, k) return __getp(k) end,\n"
 "  __newindex = function(t, k, v) __setp(k, v) end})\n"
-"local char = {Name = \"Character\", Humanoid = hum, Parent = workspace}\n"
+"rawset(hum, \"TakeDamage\", function(self, n) __setp(\"Health\", __getp(\"Health\") - (n or 0)) end)\n"
+"local char = {Name = \"Character\", Humanoid = hum, Parent = workspace, ClassName = \"Model\"}\n"
+"for _, nm in ipairs({\"Head\", \"Torso\", \"Left Arm\", \"Right Arm\", \"Left Leg\", \"Right Leg\"}) do\n"
+"  char[nm] = setmetatable({Name = nm, ClassName = \"Part\", Parent = char}, {\n"
+"    __index = function(t, k) if k == \"Color\" then return Color3.new(__getcol(nm)) end end,\n"
+"    __newindex = function(t, k, v)\n"
+"      if k == \"Color\" then __setcol(nm, v.R, v.G, v.B)\n"
+"      elseif k == \"BrickColor\" then __setcol(nm, v.Color.R, v.Color.G, v.Color.B) end\n"
+"    end})\n"
+"end\n"
 "local root = setmetatable({Name = \"HumanoidRootPart\", ClassName = \"Part\"}, {\n"
 "  __index = function(t, k)\n"
 "    if k == \"Position\" then return Vector3.new(__getp(\"Position\")) end\n"
@@ -880,7 +965,8 @@ static const char PRELUDE[] =
 "  return {Connect = function(self, fn) hs[#hs + 1] = fn; return {Disconnect = function() end} end,\n"
 "          _fire = function(...) for _, f in ipairs(hs) do spawn(f, ...) end end}\n"
 "end\n"
-"local player = {Name = \"Player\", UserId = 1, Character = char, PlayerAdded = nil}\n"
+"local player = {Name = \"Player\", UserId = 1, Character = char}\n"
+"playerRef = player\n"
 "player.CharacterAdded = newSignal()\n"
 "local Players = {LocalPlayer = player, GetPlayerFromCharacter = function() return player end,\n"
 "  GetPlayers = function() return {player} end, PlayerAdded = newSignal(), PlayerRemoving = newSignal()}\n"
@@ -888,15 +974,47 @@ static const char PRELUDE[] =
 "  if k == \"TimeOfDay\" then __time(tonumber(string.match(tostring(v), \"^(%d+)\")) or 14) end\n"
 "  rawset(t, k, v)\n"
 "end})\n"
+"local function newTick()\n"
+"  local hs = {}\n"
+"  return {Connect = function(self, fn)\n"
+"    hs[#hs + 1] = fn\n"
+"    return {Disconnect = function() for k, f in ipairs(hs) do if f == fn then table.remove(hs, k) break end end end}\n"
+"  end,\n"
+"  _tick = function(dt) for k = #hs, 1, -1 do local ok, err = pcall(hs[k], dt); if not ok then __log(tostring(err)); table.remove(hs, k) end end end}\n"
+"end\n"
+"RunService = {Heartbeat = newTick(), Stepped = newTick(), RenderStepped = newTick()}\n"
 "local Debris = {AddItem = function(self, o, t)\n"
 "  delay(t or 10, function() if o and o.Destroy then o:Destroy() end end)\n"
 "end}\n"
-"game = setmetatable({Workspace = workspace, Players = Players, Lighting = Lighting, Debris = Debris,\n"
+"game = setmetatable({Workspace = workspace, Players = Players, Lighting = Lighting, Debris = Debris, RunService = RunService,\n"
 "  GetService = function(self, n)\n"
 "    if n == \"Workspace\" then return workspace elseif n == \"Players\" then return Players\n"
-"    elseif n == \"Lighting\" then return Lighting elseif n == \"Debris\" then return Debris end\n"
+"    elseif n == \"Lighting\" then return Lighting elseif n == \"Debris\" then return Debris\n"
+"    elseif n == \"RunService\" then return RunService end\n"
 "    return dummy\n"
 "  end}, {__index = function() return dummy end})\n"
+"local VALUES = {IntValue = 0, NumberValue = 0, StringValue = \"\", BoolValue = false, ObjectValue = false}\n"
+"local nslot = 0\n"
+"local function valueObj(cn)\n"
+"  local st = {ClassName = cn, Name = cn, Value = VALUES[cn], Destroy = function() end}\n"
+"  local function push()\n"
+"    if st.__slot then __score(st.__slot, tostring(st.Name), tostring(st.Value)) end\n"
+"  end\n"
+"  return setmetatable({}, {\n"
+"    __index = function(t, k) return st[k] end,\n"
+"    __newindex = function(t, k, v)\n"
+"      st[k] = v\n"
+"      if k == \"Parent\" and type(v) == \"table\" then\n"
+"        if rawget(v, \"__m\") then\n"
+"          local kids = rawget(v, \"__kids\")\n"
+"          if not kids then kids = {}; rawset(v, \"__kids\", kids) end\n"
+"          kids[st.Name] = t\n"
+"        else rawset(v, st.Name, t) end\n"
+"        if v.Name == \"leaderstats\" and not st.__slot and nslot < 4 then st.__slot = nslot; nslot = nslot + 1 end\n"
+"        push()\n"
+"      elseif k == \"Value\" or k == \"Name\" then push() end\n"
+"    end})\n"
+"end\n"
 "local FX = {Fire = 1, Smoke = 2, Sparkles = 3}\n"
 "local function effect(cn)\n"
 "  local o = {ClassName = cn, Name = cn}\n"
@@ -924,6 +1042,10 @@ static const char PRELUDE[] =
 "    if i then o = part(i) end\n"
 "  elseif FX[cn] or cn == \"Explosion\" or cn == \"Message\" or cn == \"Hint\" then\n"
 "    o = effect(cn)\n"
+"  elseif VALUES[cn] ~= nil then\n"
+"    o = valueObj(cn)\n"
+"  elseif cn == \"Model\" or cn == \"Folder\" then\n"
+"    local mi = __newmodel(); if mi then o = container(mi) end\n"
 "  end\n"
 "  if not o then return dummy end\n"
 "  if parent then o.Parent = parent end\n"
@@ -934,8 +1056,8 @@ static const char PRELUDE[] =
 "  player.CharacterAdded._fire(char)\n"
 "end\n"
 "function __respawned() player.CharacterAdded._fire(char) end\n"
-"function __run(src, pi)\n"
-"  local env = setmetatable({script = {Name = \"Script\", Parent = pi and part(pi) or workspace}}, {__index = _G})\n"
+"function __run(src, pi, mi)\n"
+"  local env = setmetatable({script = {Name = \"Script\", Parent = pi and part(pi) or container(mi or 0)}}, {__index = _G})\n"
 "  local f, err = load(src, \"=script\", \"t\", env)\n"
 "  if not f then __log(tostring(err)); return end\n"
 "  spawn(f)\n"
@@ -1010,6 +1132,81 @@ static int l_msg(lua_State *l) {
     return 0;
 }
 static int l_time(lua_State *l) { setTime((float)luaL_checknumber(l, 1)); return 0; }
+static int l_child(lua_State *l) {
+    int mi = (int)luaL_checkinteger(l, 1); const char *n = luaL_checkstring(l, 2);
+    for (int i = 0; i < nparts; i++)
+        if (parts[i].model == mi && parts[i].hx > 0 && !strcmp(parts[i].name, n)) { lua_pushinteger(l, 1); lua_pushinteger(l, i + 1); return 2; }
+    for (int m = 1; m < nmodels; m++)
+        if (models[m].alive && models[m].parent == mi && !strcmp(models[m].name, n)) { lua_pushinteger(l, 2); lua_pushinteger(l, m); return 2; }
+    lua_pushnil(l); return 1;
+}
+static int l_children(lua_State *l) {
+    int mi = (int)luaL_checkinteger(l, 1), k = 1;
+    lua_newtable(l);
+    for (int i = 0; i < nparts; i++)
+        if (parts[i].model == mi && parts[i].hx > 0) { lua_pushinteger(l, 1); lua_rawseti(l, -2, k++); lua_pushinteger(l, i + 1); lua_rawseti(l, -2, k++); }
+    for (int m = 1; m < nmodels; m++)
+        if (models[m].alive && models[m].parent == mi) { lua_pushinteger(l, 2); lua_rawseti(l, -2, k++); lua_pushinteger(l, m); lua_rawseti(l, -2, k++); }
+    return 1;
+}
+static int midx(lua_State *l, int n) { int m = (int)luaL_checkinteger(l, n); if (m < 0 || m >= nmodels) luaL_error(l, "bad model"); return m; }
+static int l_mname(lua_State *l) { int m = midx(l, 1); lua_pushstring(l, m == 0 ? "Workspace" : models[m].name); return 1; }
+static int l_mparent(lua_State *l) { int m = midx(l, 1); lua_pushinteger(l, m == 0 ? 0 : models[m].parent); return 1; }
+static int l_msetname(lua_State *l) { int m = midx(l, 1); if (m > 0) { strncpy(models[m].name, luaL_checkstring(l, 2), 23); models[m].name[23] = 0; } return 0; }
+static int l_msetparent(lua_State *l) { int m = midx(l, 1); if (m > 0) models[m].parent = (int)luaL_checkinteger(l, 2); return 0; }
+static int l_newmodel(lua_State *l) {
+    if (nmodels >= 64) { lua_pushnil(l); return 1; }
+    strcpy(models[nmodels].name, "Model"); models[nmodels].parent = 0; models[nmodels].alive = 1;
+    lua_pushinteger(l, nmodels++); return 1;
+}
+static int l_pparent(lua_State *l) { lua_pushinteger(l, parts[pidx(l, 1)].model); return 1; }
+static int l_psetparent(lua_State *l) { parts[pidx(l, 1)].model = (u8)luaL_checkinteger(l, 2); return 0; }
+static int l_mmove(lua_State *l) {
+    int m = midx(l, 1); float dx = luaL_checknumber(l, 2) * S, dy = luaL_checknumber(l, 3) * S, dz = luaL_checknumber(l, 4) * S;
+    for (int i = 0; i < nparts; i++) if (parts[i].hx > 0 && inModel(parts[i].model, m)) { parts[i].x += dx; parts[i].y += dy; parts[i].z += dz; parts[i].asleep = 0; }
+    return 0;
+}
+static int l_mcenter(lua_State *l) {
+    int m = midx(l, 1), n = 0; float x = 0, y = 0, z = 0;
+    for (int i = 0; i < nparts; i++) if (parts[i].hx > 0 && inModel(parts[i].model, m)) { x += parts[i].x; y += parts[i].y; z += parts[i].z; n++; }
+    if (!n) n = 1;
+    lua_pushnumber(l, x / n / S); lua_pushnumber(l, y / n / S); lua_pushnumber(l, z / n / S); return 3;
+}
+static int l_mdestroy(lua_State *l) {
+    int m = midx(l, 1);
+    if (m == 0) return 0;
+    models[m].alive = 0;
+    for (int i = 0; i < nparts; i++) if (inModel(parts[i].model, m)) { Part *p = &parts[i]; p->hx = p->hy = p->hz = p->lhx = p->lhy = p->lhz = 0; p->solid = p->vis = p->listen = 0; p->anchored = 1; }
+    return 0;
+}
+static int l_clone(lua_State *l) {
+    int i = pidx(l, 1);
+    if (nparts >= MAXP) { lua_pushnil(l); return 1; }
+    parts[nparts] = parts[i]; parts[nparts].listen = 0; parts[nparts].touching = 0; parts[nparts].asleep = 0;
+    lua_pushinteger(l, ++nparts); return 1;
+}
+static int limbIdx(const char *n) {
+    static const char *N[6] = {"Head", "Torso", "Left Arm", "Right Arm", "Left Leg", "Right Leg"};
+    for (int i = 0; i < 6; i++) if (!strcmp(N[i], n)) return i;
+    return -1;
+}
+static int l_setcol(lua_State *l) {
+    int i = limbIdx(luaL_checkstring(l, 1));
+    if (i >= 0) limbCol[i] = RGB15(c5(luaL_checknumber(l, 2)), c5(luaL_checknumber(l, 3)), c5(luaL_checknumber(l, 4)));
+    return 0;
+}
+static int l_getcol(lua_State *l) {
+    int i = limbIdx(luaL_checkstring(l, 1)); u16 c = i >= 0 ? limbCol[i] : 0;
+    lua_pushnumber(l, (c & 31) / 31.0f); lua_pushnumber(l, ((c >> 5) & 31) / 31.0f); lua_pushnumber(l, ((c >> 10) & 31) / 31.0f); return 3;
+}
+static int l_score(lua_State *l) {
+    int k = (int)luaL_checkinteger(l, 1);
+    if (k < 0 || k > 3) return 0;
+    strncpy(stats[k].name, luaL_checkstring(l, 2), 15); stats[k].name[15] = 0;
+    strncpy(stats[k].val, luaL_checkstring(l, 3), 11); stats[k].val[11] = 0;
+    if (k + 1 > nstats) nstats = k + 1;
+    return 0;
+}
 static int l_getp(lua_State *l) {
     const char *k = luaL_checkstring(l, 1);
     if (!strcmp(k, "Position")) { lua_pushnumber(l, px / S); lua_pushnumber(l, py / S); lua_pushnumber(l, pz / S); return 3; }
@@ -1017,6 +1214,7 @@ static int l_getp(lua_State *l) {
     if (!strcmp(k, "MaxHealth")) { lua_pushnumber(l, 100); return 1; }
     if (!strcmp(k, "WalkSpeed")) { lua_pushnumber(l, plWalk); return 1; }
     if (!strcmp(k, "JumpPower")) { lua_pushnumber(l, plJump); return 1; }
+    if (!strcmp(k, "Sit")) { lua_pushboolean(l, sitting != 0); return 1; }
     lua_pushnil(l); return 1;
 }
 static int l_setp(lua_State *l) {
@@ -1025,6 +1223,7 @@ static int l_setp(lua_State *l) {
     else if (!strcmp(k, "Health")) { plHealth = luaL_checknumber(l, 2); if (plHealth <= 0) needRespawn = 1; }
     else if (!strcmp(k, "WalkSpeed")) plWalk = luaL_checknumber(l, 2);
     else if (!strcmp(k, "JumpPower")) plJump = luaL_checknumber(l, 2);
+    else if (!strcmp(k, "Jump")) { if (lua_toboolean(l, 2)) jumpReq = 1; }
     return 0;
 }
 
@@ -1047,12 +1246,21 @@ static void luaStart(void) {
     lua_register(L, "__setp", l_setp);   lua_register(L, "__fx", l_fx);
     lua_register(L, "__explode", l_explode); lua_register(L, "__msg", l_msg);
     lua_register(L, "__time", l_time);
+    lua_register(L, "__child", l_child);       lua_register(L, "__children", l_children);
+    lua_register(L, "__mname", l_mname);       lua_register(L, "__mparent", l_mparent);
+    lua_register(L, "__msetname", l_msetname); lua_register(L, "__msetparent", l_msetparent);
+    lua_register(L, "__newmodel", l_newmodel); lua_register(L, "__pparent", l_pparent);
+    lua_register(L, "__psetparent", l_psetparent); lua_register(L, "__mmove", l_mmove);
+    lua_register(L, "__mcenter", l_mcenter);   lua_register(L, "__mdestroy", l_mdestroy);
+    lua_register(L, "__clone", l_clone);       lua_register(L, "__setcol", l_setcol);
+    lua_register(L, "__getcol", l_getcol);     lua_register(L, "__score", l_score);
     if (luaL_dostring(L, PRELUDE)) { luaErr(); luaStop(); return; }
     for (int i = 0; i < nscripts; i++) {
         lua_getglobal(L, "__run");
         lua_pushstring(L, scripts[i].src);
         if (scripts[i].part >= 0) lua_pushinteger(L, scripts[i].part + 1); else lua_pushnil(L);
-        if (lua_pcall(L, 2, 0, 0)) luaErr();
+        lua_pushinteger(L, scripts[i].model);
+        if (lua_pcall(L, 3, 0, 0)) luaErr();
     }
     lua_getglobal(L, "__start");
     if (lua_pcall(L, 0, 0, 0)) luaErr();
@@ -1076,7 +1284,7 @@ static u16 shade(u16 c, int f) {
     int r = c & 31, g = (c >> 5) & 31, b = (c >> 10) & 31;
     return RGB15((r * f) >> 4, (g * f) >> 4, (b * f) >> 4);
 }
-#define V(x, y, z, u, v) do { glTexCoord2f(u, v); glVertex3f(x, y, z); } while (0)
+#define V(x, y, z, u, v) do { glTexCoord2f((u) * 0.0625f, (v) * 0.0625f); glVertex3f(x, y, z); } while (0)
 
 // mask bits: 1 top, 2 +z, 4 -z, 8 +x, 16 -x.  ou>=0 -> stud texture coords on top
 static void boxM(float x0, float y0, float z0, float x1, float y1, float z1, u16 c, int mask, float ou, float ov) {
@@ -1204,35 +1412,50 @@ static void drawWorld(float cx, float cy, float cz) {
 }
 
 typedef struct { float legL, legR, armL, armR, spread, bob; } Pose;
-static void limb(float pxv, float pyv, float spread, float swing, u16 c) {
+static void limb(float pxv, float pyv, float spread, float swing, u16 c, int hand) {
     glPushMatrix();
     glTranslatef(pxv, pyv, 0);
     glRotatef(spread, 0, 0, 1);
     glRotatef(swing, 1, 0, 0);
     box(-0.125f, -0.5f, -0.125f, 0.125f, 0, 0.125f, c);
+    if (hand) box(-0.129f, -0.503f, -0.129f, 0.129f, -0.44f, 0.129f, shade(c, 12));
     glPopMatrix(1);
+}
+static const char *FACE[8] = {"..........", "..#....#..", "..#....#..", "..#....#..", "..........", ".#......#.", "..######..", ".........."};
+static void drawFace(u16 skin) {
+    const float cw = 0.03f;
+    u16 yel = shade(skin, 13), blk = RGB15(1, 1, 1);
+    glBegin(GL_QUADS);
+    for (int r = 0; r < 8; r++) {
+        float yT = 1.24f - r * cw, yB = yT - cw;
+        int c = 0;
+        while (c < 10) {
+            int bl = FACE[r][c] == '#', c0 = c;
+            while (c < 10 && (FACE[r][c] == '#') == bl) c++;
+            glColor(bl ? blk : yel);
+            float x0 = -0.15f + c0 * cw, x1 = -0.15f + c * cw;
+            glVertex3f(x0, yB, 0.15f); glVertex3f(x1, yB, 0.15f); glVertex3f(x1, yT, 0.15f); glVertex3f(x0, yT, 0.15f);
+        }
+    }
+    glEnd();
 }
 static void drawCharacter(float x, float y, float z, float facing, const Pose *ps) {
     glBindTexture(0, texStud);
     glPushMatrix();
     glTranslatef(x, y + ps->bob, z);
     glRotatef(facing, 0, 1, 0);
-    box(-0.25f, 0.5f, -0.125f, 0.25f, 1.0f, 0.125f, RGB15(5, 12, 31));                       // torso
-    boxM(-0.15f, 1.0f, -0.15f, 0.15f, 1.3f, 0.15f, RGB15(31, 27, 6), 1 | 4 | 8 | 16, -1, 0); // head (no front)
-    limb(-0.125f, 0.5f, 0, ps->legL, RGB15(6, 22, 8));
-    limb(0.125f, 0.5f, 0, ps->legR, RGB15(6, 22, 8));
-    limb(-0.375f, 1.0f, -ps->spread, ps->armL, RGB15(31, 27, 6));
-    limb(0.375f, 1.0f, ps->spread, ps->armR, RGB15(31, 27, 6));
-    glBindTexture(0, texFace);                                                                // face decal
-    glBegin(GL_QUADS);
-    glColor(RGB15(31, 31, 31));
-    glTexCoord2f(0, 0);   glVertex3f(-0.15f, 1.3f, 0.15f);
-    glTexCoord2f(32, 0);  glVertex3f(0.15f, 1.3f, 0.15f);
-    glTexCoord2f(32, 32); glVertex3f(0.15f, 1.0f, 0.15f);
-    glTexCoord2f(0, 32);  glVertex3f(-0.15f, 1.0f, 0.15f);
-    glEnd();
-    glPopMatrix(1);
+    box(-0.25f, 0.5f, -0.125f, 0.25f, 1.0f, 0.125f, limbCol[1]);                                  // torso
+    box(-0.253f, 0.497f, -0.128f, 0.253f, 0.56f, 0.128f, shade(limbCol[1], 11));                       // belt shade
+    boxM(-0.15f, 1.0f, -0.15f, 0.15f, 1.24f, 0.15f, limbCol[0], 1 | 4 | 8 | 16, -1, 0);           // head, lower
+    box(-0.125f, 1.24f, -0.125f, 0.125f, 1.30f, 0.125f, limbCol[0]);                               // head, rounded top
+    box(-0.04f, 1.30f, -0.04f, 0.04f, 1.335f, 0.04f, limbCol[0]);                                  // head stud
+    limb(-0.125f, 0.5f, 0, ps->legL, limbCol[4], 0);
+    limb(0.125f, 0.5f, 0, ps->legR, limbCol[5], 0);
+    limb(-0.375f, 1.0f, -ps->spread, ps->armL, limbCol[2], 1);
+    limb(0.375f, 1.0f, ps->spread, ps->armR, limbCol[3], 1);
     glBindTexture(0, 0);
+    drawFace(limbCol[0]);
+    glPopMatrix(1);
 }
 static void drawParticles(float yaw) {
     glBindTexture(0, 0);
@@ -1253,21 +1476,23 @@ static void drawParticles(float yaw) {
 }
 
 // ---- 2D HUD drawn on the 3D screen in an orthographic pass (16 x 12 units) ----
+#define HX(x) (((x) - 128.0f) * 0.03125f)
+#define HY(y) (((y) - 96.0f) * 0.03125f)
 static void hudBegin(void) {
-    glMatrixMode(GL_PROJECTION); glLoadIdentity(); glOrtho(0, 16, 12, 0, 0.1f, 100);
+    glMatrixMode(GL_PROJECTION); glLoadIdentity(); glOrtho(-4, 4, 3, -3, 0.1f, 8);
     glMatrixMode(GL_MODELVIEW); glLoadIdentity();
     glBindTexture(0, 0);
 }
 static void hq(float x0, float y0, float x1, float y1, u16 c) {
-    float a = x0 / 16, b = y0 / 16, cc = x1 / 16, d = y1 / 16;
+    float a = HX(x0), b = HY(y0), cc = HX(x1), d = HY(y1);
     glBegin(GL_QUADS); glColor(c);
     glVertex3f(a, b, -1); glVertex3f(cc, b, -1); glVertex3f(cc, d, -1); glVertex3f(a, d, -1);
     glEnd();
 }
 static void hudGrad(float y0, float y1, u16 c0, u16 c1, float z) {
     glBegin(GL_QUADS);
-    glColor(c0); glVertex3f(0, y0 / 16, z); glVertex3f(16, y0 / 16, z);
-    glColor(c1); glVertex3f(16, y1 / 16, z); glVertex3f(0, y1 / 16, z);
+    glColor(c0); glVertex3f(-4, HY(y0), z); glVertex3f(4, HY(y0), z);
+    glColor(c1); glVertex3f(4, HY(y1), z); glVertex3f(-4, HY(y1), z);
     glEnd();
 }
 static void hudText(float x, float y, const char *s, u16 col, float sc) {
@@ -1279,7 +1504,7 @@ static void hudText(float x, float y, const char *s, u16 col, float sc) {
             while (c < 8) {
                 if (b & (1 << c)) {
                     int c0 = c; while (c < 8 && (b & (1 << c))) c++;
-                    float a = (x + c0 * sc) / 16, d = (x + c * sc) / 16, e = (y + r * sc) / 16, f = (y + (r + 1) * sc) / 16;
+                    float a = HX(x + c0 * sc), d = HX(x + c * sc), e = HY(y + r * sc), f = HY(y + (r + 1) * sc);
                     glVertex3f(a, e, -1); glVertex3f(d, e, -1); glVertex3f(d, f, -1); glVertex3f(a, f, -1);
                 } else c++;
             }
@@ -1290,19 +1515,27 @@ static void hudText(float x, float y, const char *s, u16 col, float sc) {
 static void hudTextS(float x, float y, const char *s, u16 col, u16 sh, float sc) { hudText(x + sc, y + sc, s, sh, sc); hudText(x, y, s, col, sc); }
 static void hudTextC(float cx, float y, const char *s, u16 col, u16 sh, float sc) { hudTextS(cx - strlen(s) * 4 * sc, y, s, col, sh, sc); }
 
-static void drawIcon(float x, float y, float s, float rot, float z) {
+static void polyQ(float s, float z, const float *pts, u16 c) {   // 4 points in icon pixel space (32x32)
+    glColor(c);
+    for (int i = 0; i < 4; i++) glVertex3f((pts[i * 2] - 16) / 16.0f * s, (16 - pts[i * 2 + 1]) / 16.0f * s, z);
+}
+static void drawIcon(float x, float y, float s, float rot, float z) {   // the red block icon, drawn with polygons
+    static const float bg[8] = {0, 0, 32, 0, 32, 32, 0, 32};
+    static const float top[8] = {16, 4, 27, 10, 16, 16, 5, 10};
+    static const float left[8] = {5, 10, 16, 16, 16, 29, 5, 23};
+    static const float right[8] = {16, 16, 27, 10, 27, 23, 16, 29};
+    static const float stud[8] = {16, 7, 21, 9.5f, 16, 12, 11, 9.5f};
+    glBindTexture(0, 0);
     glPushMatrix();
     glTranslatef(x, y, z);
     glRotatef(rot, 0, 1, 0);
-    glBindTexture(0, texIcon);
     glBegin(GL_QUADS);
-    glColor(RGB15(31, 31, 31));
-    glTexCoord2f(0, 0);   glVertex3f(-s, s, 0);
-    glTexCoord2f(32, 0);  glVertex3f(s, s, 0);
-    glTexCoord2f(32, 32); glVertex3f(s, -s, 0);
-    glTexCoord2f(0, 32);  glVertex3f(-s, -s, 0);
+    polyQ(s, 0, bg, RGB15(2, 3, 9));
+    polyQ(s, 0.05f, left, RGB15(26, 6, 6));
+    polyQ(s, 0.05f, right, RGB15(17, 3, 5));
+    polyQ(s, 0.05f, top, RGB15(31, 15, 12));
+    polyQ(s, 0.10f, stud, RGB15(31, 26, 8));
     glEnd();
-    glBindTexture(0, 0);
     glPopMatrix(1);
 }
 
@@ -1310,14 +1543,18 @@ static void drawGameHud(void) {
     hudBegin();
     glPolyFmt(POLY_ALPHA(14) | POLY_CULL_NONE | POLY_ID(2));
     hq(4, 4, 112, 30, RGB15(0, 0, 0));                 // health panel
-    hq(176, 4, 252, 22, RGB15(0, 0, 0));               // player list
+    hq(148, 4, 252, 20 + nstats * 10, RGB15(0, 0, 0)); // player list
     glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(3));
     hudTextS(8, 7, "Health", RGB15(31, 31, 31), RGB15(1, 1, 1), 1);
     hq(8, 18, 108, 26, RGB15(2, 2, 3));
     int hp = (int)plHealth; if (hp < 0) hp = 0; if (hp > 100) hp = 100;
     u16 hc = hp > 60 ? RGB15(8, 26, 8) : hp > 30 ? RGB15(30, 26, 5) : RGB15(29, 7, 6);
     hq(9, 19, 9 + hp * 98 / 100.0f, 25, hc);
-    hudTextS(180, 9, "Player", RGB15(31, 31, 31), RGB15(1, 1, 1), 1);
+    hudTextS(152, 9, "Player", RGB15(31, 31, 31), RGB15(1, 1, 1), 1);
+    for (int i = 0; i < nstats; i++) {
+        hudTextS(152, 21 + i * 10, stats[i].name, RGB15(24, 28, 31), RGB15(1, 1, 1), 1);
+        hudTextS(248 - strlen(stats[i].val) * 8, 21 + i * 10, stats[i].val, RGB15(31, 27, 8), RGB15(1, 1, 1), 1);
+    }
     if (msgTimer > 0) {
         glPolyFmt(POLY_ALPHA(12) | POLY_CULL_NONE | POLY_ID(4));
         if (msgKind == 1) hq(20, 70, 236, 120, RGB15(0, 0, 0)); else hq(0, 172, 256, 192, RGB15(0, 0, 0));
@@ -1410,6 +1647,7 @@ static void checkTouches(void) {
             if (p->listen) luaFire("__fire", i + 1);
             if (p->seat && !sitting && seatCool <= 0) { sitting = i + 1; px = p->x; pz = p->z; py = p->y + p->hy + 0.02f; vy = 0; }
         }
+        if (!t && p->touching && p->listen) luaFire("__leave", i + 1);
         p->touching = t;
     }
 }
@@ -1453,7 +1691,7 @@ int main(void) {
 
     int state = 0, sel = 0, frame = 0, mframe = 0, menuDirty = 1;
     float yaw = 0, pitch = 0.5f, facing = 0, walk = 0, scroll = 0, spin = 0, dist = 2.2f, swingAmp = 0, tfacing = 0;
-    int onGround = 0, lastTx = 0, lastTy = 0, blink = -1, dragging = 0, menuDrag = 0, menuTy = 0, landT = 0, lastLog = -1, lastHp = -1;
+    int onGround = 0, lastTx = 0, lastTy = 0, blink = -1, dragging = 0, zoomDrag = 0, lastZoomI = -1, menuDrag = 0, menuTy = 0, landT = 0, lastLog = -1, lastHp = -1;
     Pose pose = {0, 0, 0, 0, 0, 0};
     touchPosition t;
 
@@ -1468,7 +1706,7 @@ int main(void) {
             spin += 0.03f;
             render3dBase();
             hudBegin(); glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(1));
-            hudGrad(0, 192, RGB15(2, 5, 16), RGB15(8, 16, 26), -90);
+            hudGrad(0, 192, RGB15(2, 5, 16), RGB15(8, 16, 26), -7.99f);
             render3dBase();
             gluLookAt(0, 0, 6, 0, 0, 0, 0, 1, 0);
             for (int i = 0; i < 5; i++) {
@@ -1519,7 +1757,8 @@ int main(void) {
                 else loadPlace(files[sel - 1]);
                 luaStart();
                 px = spawnX; py = spawnY; pz = spawnZ; vy = 0; yaw = 0; pitch = 0.5f; dist = 2.2f;
-                plHealth = 100; plWalk = 16; plJump = 50; needRespawn = 0; sitting = 0; seatCool = 0;
+                plHealth = 100; plWalk = 16; plJump = 50; needRespawn = 0; sitting = 0; seatCool = 0; nstats = 0; jumpReq = 0;
+                memcpy(limbCol, LIMB_DEFAULT, sizeof limbCol);
                 msgTimer = 0; memset(pts, 0, sizeof pts);
                 lastLog = -1; state = 2; frame = 0; swingAmp = 0; landT = 0;
                 continue;
@@ -1530,7 +1769,7 @@ int main(void) {
             scroll += (sel - scroll) * 0.2f;
             render3dBase();
             hudBegin(); glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(1));
-            hudGrad(0, 192, RGB15(4, 9, 22), RGB15(11, 20, 30), -90);
+            hudGrad(0, 192, RGB15(4, 9, 22), RGB15(11, 20, 30), -7.99f);
             render3dBase();
             gluLookAt(0, 0, 6, 0, 0, 0, 0, 1, 0);
             for (int i = 0; i < n; i++) {
@@ -1560,17 +1799,23 @@ int main(void) {
         } else {                                           // ================= game
             int pad = 0;
             if (down & KEY_TOUCH) {
-                lastTx = t.px; lastTy = t.py; dragging = inRect(t.px, t.py, 6, 44, 244, 56);
+                lastTx = t.px; lastTy = t.py;
+                zoomDrag = inRect(t.px, t.py, 220, 48, 26, 48);
+                dragging = !zoomDrag && inRect(t.px, t.py, 6, 44, 244, 56);
                 if (inRect(t.px, t.py, 6, 162, 58, 26)) { luaStop(); freeScripts(); state = 1; menuDirty = 1; continue; }
                 if (inRect(t.px, t.py, 68, 162, 80, 26)) needRespawn = 1;
                 if (inRect(t.px, t.py, 152, 162, 46, 26)) { dist += 0.4f; if (dist > 5) dist = 5; }
                 if (inRect(t.px, t.py, 202, 162, 48, 26)) { dist -= 0.4f; if (dist < 1.2f) dist = 1.2f; }
             }
+            if ((held & KEY_TOUCH) && zoomDrag) {
+                float q = (t.py - 60) / 24.0f; if (q < 0) q = 0; if (q > 1) q = 1;
+                dist = 1.2f + q * 3.8f;
+            }
             if ((held & KEY_TOUCH) && dragging) {
                 yaw -= (t.px - lastTx) * 0.02f; pitch += (t.py - lastTy) * 0.015f;
                 lastTx = t.px; lastTy = t.py; pad = 1;
             }
-            if (!(held & KEY_TOUCH)) dragging = 0;
+            if (!(held & KEY_TOUCH)) { dragging = 0; zoomDrag = 0; }
             (void)pad;
             if (held & KEY_L) yaw += 0.05f;
             if (held & KEY_R) yaw -= 0.05f;
@@ -1606,7 +1851,8 @@ int main(void) {
                     if (!hits(px, py, nz)) pz = nz;
                     else if (onGround && !hits(px, py + STEP, nz)) { pz = nz; py += STEP; }
                 }
-                if ((held & KEY_A) && onGround) { vy = JUMP * (plJump / 50.0f); onGround = 0; }
+                if (((held & KEY_A) || jumpReq) && onGround) { vy = JUMP * (plJump / 50.0f); onGround = 0; }
+                jumpReq = 0;
                 vy -= GRAV; if (vy < -0.5f) vy = -0.5f;
                 float ny = py + vy;
                 if (!hits(px, ny, pz)) { py = ny; onGround = 0; }
@@ -1649,12 +1895,22 @@ int main(void) {
             render3dBase();
             gluLookAt(cx, cyy, cz, px, py + 0.7f, pz, 0, 1, 0);
             drawWorld(px, py, pz);
+            if (onGround && !sitting) {
+                glBindTexture(0, 0);
+                glPolyFmt(POLY_ALPHA(12) | POLY_CULL_NONE | POLY_ID(6));
+                glPushMatrix(); glTranslatef(px, py + 0.012f, pz);
+                glBegin(GL_QUADS); glColor(RGB15(0, 0, 0));
+                glVertex3f(-0.3f, 0, -0.3f); glVertex3f(0.3f, 0, -0.3f); glVertex3f(0.3f, 0, 0.3f); glVertex3f(-0.3f, 0, 0.3f);
+                glEnd(); glPopMatrix(1);
+                glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(1));
+            }
             drawCharacter(px, py, pz, facing, &pose);
             drawParticles(yaw);
             drawGameHud();
 
-            if ((frame % 20) == 0 || nlog != lastLog || (int)plHealth != lastHp || (down & KEY_TOUCH)) {
-                uiGame(nlog); subDirty = 1; lastLog = nlog; lastHp = (int)plHealth;
+            int zi = (int)(dist * 10);
+            if ((frame % 20) == 0 || nlog != lastLog || (int)plHealth != lastHp || zi != lastZoomI || (down & KEY_TOUCH)) {
+                uiGame(nlog, dist); subDirty = 1; lastLog = nlog; lastHp = (int)plHealth; lastZoomI = zi;
             }
         }
 
