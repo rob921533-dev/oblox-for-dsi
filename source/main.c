@@ -1,10 +1,10 @@
-// Roroblox DSi v3 - a Roblox-2007-style place player for Nintendo DS/DSi (libnds + Lua)
-// Put your places in /Roroblox/ on the SD card (.rbxlx / XML .rbxl).
+// DSiBlox - a Roblox-style place player for Nintendo DS/DSi (libnds + Lua)
+// Put your places in /DSiBlox/ (or /Roroblox/) on the SD card (.rbxlx / XML .rbxl).
 //
 // Splash : touch the screen or press A
 // Menu   : tap a game / UP-DOWN, A or PLAY to start, SELECT = refresh list
 // Game   : D-PAD move, A jump, drag the pad on the bottom screen = camera,
-//          L/R turn camera, X/Y zoom, SELECT respawn, START = menu
+//          L/R turn camera, X/Y zoom, SELECT respawn, START or the logo = menu
 #include <nds.h>
 #include <fat.h>
 #include <dirent.h>
@@ -56,6 +56,19 @@ static Model models[64];
 static int  nmodels = 1;                 // index 0 = Workspace
 static struct { char name[16]; char val[12]; } stats[4];
 static int  nstats, jumpReq;
+typedef struct { int sens, view, fps, coords, invert, studs, shadows, particles; } Cfg;
+static Cfg cfg = {5, 5, 0, 1, 0, 1, 1, 1};
+static float viewWin = 7.5f;
+static int   maxDraw = 150;
+static void applyCfg(void) { viewWin = 3.5f + (cfg.view - 1) * 1.0f; maxDraw = 90 + cfg.view * 12; }
+static void saveCfg(void) { FILE *f = fopen("/DSiBlox/settings.cfg", "wb"); if (f) { fwrite(&cfg, sizeof cfg, 1, f); fclose(f); } }
+static void loadCfg(void) {
+    FILE *f = fopen("/DSiBlox/settings.cfg", "rb");
+    if (!f) return;
+    Cfg c;
+    if (fread(&c, sizeof c, 1, f) == 1 && c.sens >= 1 && c.sens <= 10 && c.view >= 1 && c.view <= 5) cfg = c;
+    fclose(f);
+}
 static u16  limbCol[6];
 static const u16 LIMB_DEFAULT[6] = { RGB15(30, 25, 6), RGB15(1, 13, 21), RGB15(30, 25, 6), RGB15(30, 25, 6), RGB15(9, 18, 9), RGB15(9, 18, 9) };
 static int inModel(int m, int anc) {
@@ -65,6 +78,8 @@ static int inModel(int m, int anc) {
 }
 static Particle pts[MAXPT];
 static char files[MAXF][64];
+static u8   fdir[MAXF];
+static const char *DIRS[2] = {"/DSiBlox", "/Roroblox"};
 static int  fkb[MAXF];
 static int  nfiles;
 static char logbuf[MAXLOG][32];
@@ -275,10 +290,37 @@ static void sIcon(int x, int y, int size) {   // size 32 or 16 (nearest)
             sPix(x + i, y + j, ICON_PAL[ix] | 0x8000);
         }
 }
+static void sCircle(int cx, int cy, int r, u16 c) {
+    for (int dy = -r; dy <= r; dy++) {
+        int w = (int)(sqrtf((float)(r * r - dy * dy)) + 0.5f);
+        sRect(cx - w, cy + dy, 2 * w + 1, 1, c);
+    }
+}
+static u16 bwOf(int ix) {
+    switch (ix) {
+        case 2: case 5: case 10: case 13: return C16(255, 255, 255);
+        case 3: return C16(185, 185, 185);
+        case 4: return C16(105, 105, 105);
+        default: return 0;
+    }
+}
+static void sLogoBW(int cx, int cy, int r) {   // black and white round DSiBlox button
+    sCircle(cx, cy, r, C16(255, 255, 255));
+    sCircle(cx, cy, r - 1, C16(0, 0, 0));
+    for (int j = 0; j < 16; j++)
+        for (int i = 0; i < 16; i++) {
+            int k = (j * 2) * 32 + i * 2;
+            u8 b = ICON_PIX[k >> 1];
+            int ix = (k & 1) ? (b & 15) : (b >> 4);
+            u16 c = bwOf(ix);
+            if (c) sPix(cx - 8 + i, cy - 8 + j, c);
+        }
+}
 static void sBtn(int x, int y, int w, int h, const char *label, int kind) {
     int t[3], b[3], bd[3];
     if (kind == 1) { int a[] = {130, 205, 70}, c[] = {55, 145, 30}, d[] = {35, 95, 20}; memcpy(t, a, 12); memcpy(b, c, 12); memcpy(bd, d, 12); }
     else if (kind == 0) { int a[] = {105, 170, 240}, c[] = {40, 100, 190}, d[] = {25, 65, 130}; memcpy(t, a, 12); memcpy(b, c, 12); memcpy(bd, d, 12); }
+    else if (kind == 3) { int a[] = {235, 120, 105}, c[] = {185, 45, 40}, d[] = {110, 25, 25}; memcpy(t, a, 12); memcpy(b, c, 12); memcpy(bd, d, 12); }
     else { int a[] = {215, 220, 230}, c[] = {150, 158, 175}, d[] = {95, 100, 120}; memcpy(t, a, 12); memcpy(b, c, 12); memcpy(bd, d, 12); }
     sRRect(x, y, w, h, C16(bd[0], bd[1], bd[2]));
     sGrad(x + 1, y + 1, w - 2, h / 2, t[0], t[1], t[2], (t[0] + b[0]) / 2, (t[1] + b[1]) / 2, (t[2] + b[2]) / 2);
@@ -299,7 +341,7 @@ static int menuFirst(int sel) { return sel < 3 ? 0 : sel - 2; }
 static void uiSplash(int blink) {
     sGrad(0, 0, 256, 192, 18, 44, 104, 70, 130, 200);
     sIcon(112, 40, 32);
-    sTextC(128, 82, "ROROBLOX", WHITE16, C16(10, 20, 50), 2);
+    sTextC(128, 82, "DSiBlox", WHITE16, C16(10, 20, 50), 2);
     sTextC(128, 104, "for Nintendo DSi", C16(200, 225, 255), C16(10, 20, 50), 1);
     if (blink) {
         sRRect(28, 128, 200, 30, C16(15, 40, 95));
@@ -315,7 +357,7 @@ static void uiMenu(int sel, int n) {
     sGrad(0, 0, 256, 24, 76, 146, 226, 28, 84, 160);
     sRect(0, 24, 256, 1, C16(14, 48, 100));
     sIcon(4, 4, 16);
-    sTextS(24, 8, "ROROBLOX", WHITE16, C16(15, 40, 90), 1);
+    sTextS(24, 8, "DSiBlox", WHITE16, C16(15, 40, 90), 1);
     sText(168, 8, "My Games", C16(215, 232, 255), 1);
     int first = menuFirst(sel);
     for (int i = 0; i < 3; i++) {
@@ -347,10 +389,11 @@ static void uiMenu(int sel, int n) {
 static void uiGame(int logN, float dist) {
     sGrad(0, 0, 256, 192, 44, 50, 64, 22, 25, 33);
     sGrad(0, 0, 256, 22, 76, 146, 226, 30, 86, 162);
-    sIcon(4, 3, 16);
+    sLogoBW(14, 11, 10);
     char nm[32]; strncpy(nm, placeName, 22); nm[22] = 0;
     char *dot = strrchr(nm, '.'); if (dot) *dot = 0;
-    sTextS(24, 7, nm, WHITE16, C16(15, 40, 90), 1);
+    sTextS(30, 7, nm, WHITE16, C16(15, 40, 90), 1);
+    sText(188, 7, "tap logo", C16(205, 225, 255), 1);
     // health
     sText(8, 28, "Health", C16(220, 225, 235), 1);
     int hp = (int)plHealth; if (hp < 0) hp = 0; if (hp > 100) hp = 100;
@@ -365,7 +408,7 @@ static void uiGame(int logN, float dist) {
     sTextC(112, 52, "< CAMERA >", WHITE16, C16(20, 40, 80), 2);
     sTextC(112, 74, "drag the stylus to look", C16(205, 222, 250), C16(25, 45, 90), 1);
     char pos[40]; snprintf(pos, sizeof pos, "x %d  y %d  z %d", (int)(px / S), (int)(py / S), (int)(pz / S));
-    sTextC(112, 86, pos, C16(255, 225, 120), C16(25, 45, 90), 1);
+    if (cfg.coords) sTextC(112, 86, pos, C16(255, 225, 120), C16(25, 45, 90), 1);
     // zoom slider (the DS touchscreen has one touch point, so no pinch gesture)
     sRRect(220, 48, 26, 48, C16(14, 34, 78));
     sText(229, 50, "+", WHITE16, 1);
@@ -384,6 +427,35 @@ static void uiGame(int logN, float dist) {
     sBtn(68, 162, 80, 26, "RESPAWN", 0);
     sBtn(152, 162, 46, 26, "ZOOM-", 2);
     sBtn(202, 162, 48, 26, "ZOOM+", 2);
+}
+
+static void uiPause(void) {
+    sGrad(0, 0, 256, 192, 38, 42, 54, 20, 22, 28);
+    sBtn(4, 4, 78, 26, "LEAVE", 3);
+    sBtn(89, 4, 78, 26, "RESPAWN", 2);
+    sBtn(174, 4, 78, 26, "RESUME", 1);
+    sRect(4, 35, 248, 1, C16(90, 98, 120));
+    sText(8, 38, "Settings", C16(255, 210, 90), 1);
+    static const char *LB[8] = {"Camera Sensitivity", "View Distance", "Show FPS", "Show Coordinates", "Invert Camera Y", "Stud Texture", "Shadows", "Particles"};
+    int tog[6] = {cfg.fps, cfg.coords, cfg.invert, cfg.studs, cfg.shadows, cfg.particles};
+    for (int i = 0; i < 8; i++) {
+        int y = 48 + i * 16;
+        if (i & 1) sRect(4, y - 1, 248, 16, C16(30, 34, 44));
+        sText(8, y + 3, LB[i], C16(225, 232, 245), 1);
+        if (i < 2) {
+            int v = i == 0 ? cfg.sens : cfg.view, mx = i == 0 ? 10 : 5;
+            sRect(160, y + 6, 70, 3, C16(120, 132, 160));
+            sRect(160, y + 6, (v - 1) * 70 / (mx - 1), 3, C16(255, 210, 90));
+            sRRect(160 + (v - 1) * 70 / (mx - 1) - 3, y + 2, 7, 11, C16(255, 255, 255));
+            char nb[8]; snprintf(nb, sizeof nb, "%d", v);
+            sText(238, y + 3, nb, C16(255, 225, 120), 1);
+        } else {
+            int on = tog[i - 2];
+            sRRect(200, y + 1, 48, 13, on ? C16(40, 140, 40) : C16(95, 100, 118));
+            sTextC(224, y + 4, on ? "ON" : "OFF", WHITE16, C16(15, 30, 15), 1);
+        }
+    }
+    sText(8, 180, "START or B: resume", C16(140, 150, 175), 1);
 }
 
 
@@ -515,20 +587,23 @@ static int isPlace(const char *n) {
 
 static void scanFiles(void) {
     nfiles = 0;
-    mkdir("/Roroblox", 0777);
-    DIR *d = opendir("/Roroblox");
-    if (!d) return;
-    struct dirent *e;
-    while ((e = readdir(d)) && nfiles < MAXF) {
-        if (e->d_type == DT_DIR) continue;
-        if (!isPlace(e->d_name)) continue;
-        strncpy(files[nfiles], e->d_name, 63); files[nfiles][63] = 0;
-        char path[128]; struct stat st;
-        snprintf(path, sizeof path, "/Roroblox/%s", e->d_name);
-        fkb[nfiles] = stat(path, &st) == 0 ? (int)(st.st_size / 1024) : 0;
-        nfiles++;
+    mkdir("/DSiBlox", 0777);
+    for (int di = 0; di < 2; di++) {
+        DIR *d = opendir(DIRS[di]);
+        if (!d) continue;
+        struct dirent *e;
+        while ((e = readdir(d)) && nfiles < MAXF) {
+            if (e->d_type == DT_DIR) continue;
+            if (!isPlace(e->d_name)) continue;
+            strncpy(files[nfiles], e->d_name, 63); files[nfiles][63] = 0;
+            char path[160]; struct stat st;
+            snprintf(path, sizeof path, "%s/%s", DIRS[di], e->d_name);
+            fkb[nfiles] = stat(path, &st) == 0 ? (int)(st.st_size / 1024) : 0;
+            fdir[nfiles] = di;
+            nfiles++;
+        }
+        closedir(d);
     }
-    closedir(d);
 }
 
 // ---- XML (.rbxlx / text .rbxl) parsing ------------------------------------
@@ -650,9 +725,9 @@ static void parseXml(const char *buf) {
     }
 }
 
-static void loadPlace(const char *name) {
-    char path[128];
-    snprintf(path, sizeof path, "/Roroblox/%s", name);
+static void loadPlace(const char *name, int di) {
+    char path[160];
+    snprintf(path, sizeof path, "%s/%s", DIRS[di], name);
     strncpy(placeName, name, 63); placeName[63] = 0;
     freeScripts();
     nparts = 0; nlog = 0; nemit = 0; nmodels = 1;
@@ -1374,17 +1449,17 @@ static void multRot(const float *r) {
 static void drawWorld(float cx, float cy, float cz) {
     int drawn = 0;
     glBindTexture(0, texStud);
-    for (int i = 0; i < nparts && drawn < MAXDRAW; i++) {
+    for (int i = 0; i < nparts && drawn < maxDraw; i++) {
         Part *p = &parts[i];
         if (!p->vis || p->hx == 0) continue;
-        if (fabsf(p->x - cx) > p->hx + WIN || fabsf(p->z - cz) > p->hz + WIN) continue;
+        if (fabsf(p->x - cx) > p->hx + viewWin || fabsf(p->z - cz) > p->hz + viewWin) continue;
         if (!p->rotated && p->shape == SH_BLOCK) {
-            float lx = fmaxf(p->x - p->hx, cx - WIN), hx = fminf(p->x + p->hx, cx + WIN);
-            float ly = fmaxf(p->y - p->hy, cy - WIN), hy = fminf(p->y + p->hy, cy + WIN);
-            float lz = fmaxf(p->z - p->hz, cz - WIN), hz = fminf(p->z + p->hz, cz + WIN);
+            float lx = fmaxf(p->x - p->hx, cx - viewWin), hx = fminf(p->x + p->hx, cx + viewWin);
+            float ly = fmaxf(p->y - p->hy, cy - viewWin), hy = fminf(p->y + p->hy, cy + viewWin);
+            float lz = fmaxf(p->z - p->hz, cz - viewWin), hz = fminf(p->z + p->hz, cz + viewWin);
             if (lx >= hx || ly >= hy || lz >= hz) continue;
             float ou = -1, ov = 0;
-            if (p->stud) {
+            if (p->stud && cfg.studs) {
                 ou = fmodf(lx * 64.0f, 16.0f); if (ou < 0) ou += 16;
                 ov = fmodf(lz * 64.0f, 16.0f); if (ov < 0) ov += 16;
             }
@@ -1478,15 +1553,18 @@ static void drawParticles(float yaw) {
 // ---- 2D HUD drawn on the 3D screen in an orthographic pass (16 x 12 units) ----
 #define HX(x) (((x) - 128.0f) * 0.03125f)
 #define HY(y) (((y) - 96.0f) * 0.03125f)
+static float hudZ;
 static void hudBegin(void) {
     glMatrixMode(GL_PROJECTION); glLoadIdentity(); glOrtho(-4, 4, 3, -3, 0.1f, 8);
     glMatrixMode(GL_MODELVIEW); glLoadIdentity();
     glBindTexture(0, 0);
+    hudZ = -1.0f;
 }
 static void hq(float x0, float y0, float x1, float y1, u16 c) {
+    hudZ += 0.004f;
     float a = HX(x0), b = HY(y0), cc = HX(x1), d = HY(y1);
     glBegin(GL_QUADS); glColor(c);
-    glVertex3f(a, b, -1); glVertex3f(cc, b, -1); glVertex3f(cc, d, -1); glVertex3f(a, d, -1);
+    glVertex3f(a, b, hudZ); glVertex3f(cc, b, hudZ); glVertex3f(cc, d, hudZ); glVertex3f(a, d, hudZ);
     glEnd();
 }
 static void hudGrad(float y0, float y1, u16 c0, u16 c1, float z) {
@@ -1496,6 +1574,7 @@ static void hudGrad(float y0, float y1, u16 c0, u16 c1, float z) {
     glEnd();
 }
 static void hudText(float x, float y, const char *s, u16 col, float sc) {
+    hudZ += 0.004f;
     glBegin(GL_QUADS); glColor(col);
     for (; *s; s++, x += 8 * sc) {
         const u8 *g = FONT[*s & 127];
@@ -1505,12 +1584,42 @@ static void hudText(float x, float y, const char *s, u16 col, float sc) {
                 if (b & (1 << c)) {
                     int c0 = c; while (c < 8 && (b & (1 << c))) c++;
                     float a = HX(x + c0 * sc), d = HX(x + c * sc), e = HY(y + r * sc), f = HY(y + (r + 1) * sc);
-                    glVertex3f(a, e, -1); glVertex3f(d, e, -1); glVertex3f(d, f, -1); glVertex3f(a, f, -1);
+                    glVertex3f(a, e, hudZ); glVertex3f(d, e, hudZ); glVertex3f(d, f, hudZ); glVertex3f(a, f, hudZ);
                 } else c++;
             }
         }
     }
     glEnd();
+}
+static void hudCircle(float cx, float cy, float r, u16 c) {
+    hudZ += 0.004f;
+    glBegin(GL_TRIANGLES); glColor(c);
+    for (int i = 0; i < 16; i++) {
+        float a0 = i * 0.3927f, a1 = (i + 1) * 0.3927f;
+        glVertex3f(HX(cx), HY(cy), hudZ);
+        glVertex3f(HX(cx + cosf(a0) * r), HY(cy + sinf(a0) * r), hudZ);
+        glVertex3f(HX(cx + cosf(a1) * r), HY(cy + sinf(a1) * r), hudZ);
+    }
+    glEnd();
+}
+static void hudQ(float cx, float cy, float k, const float *p, u16 c) {
+    hudZ += 0.004f;
+    glBegin(GL_QUADS); glColor(c);
+    for (int i = 0; i < 4; i++) glVertex3f(HX(cx + (p[i * 2] - 16) * k), HY(cy + (p[i * 2 + 1] - 16) * k), hudZ);
+    glEnd();
+}
+static void hudLogoBW(float cx, float cy, float r) {   // black and white round DSiBlox button
+    static const float top[8] = {16, 4, 27, 10, 16, 16, 5, 10};
+    static const float left[8] = {5, 10, 16, 16, 16, 29, 5, 23};
+    static const float right[8] = {16, 16, 27, 10, 27, 23, 16, 29};
+    static const float stud[8] = {16, 7, 21, 9.5f, 16, 12, 11, 9.5f};
+    hudCircle(cx, cy, r, RGB15(31, 31, 31));
+    hudCircle(cx, cy, r - 1.5f, RGB15(1, 1, 1));
+    float k = r * 0.054f;
+    hudQ(cx, cy, k, left, RGB15(22, 22, 22));
+    hudQ(cx, cy, k, right, RGB15(11, 11, 11));
+    hudQ(cx, cy, k, top, RGB15(31, 31, 31));
+    hudQ(cx, cy, k, stud, RGB15(14, 14, 14));
 }
 static void hudTextS(float x, float y, const char *s, u16 col, u16 sh, float sc) { hudText(x + sc, y + sc, s, sh, sc); hudText(x, y, s, col, sc); }
 static void hudTextC(float cx, float y, const char *s, u16 col, u16 sh, float sc) { hudTextS(cx - strlen(s) * 4 * sc, y, s, col, sh, sc); }
@@ -1539,22 +1648,24 @@ static void drawIcon(float x, float y, float s, float rot, float z) {   // the r
     glPopMatrix(1);
 }
 
-static void drawGameHud(void) {
+static void drawGameHud(int paused, int fps) {
     hudBegin();
     glPolyFmt(POLY_ALPHA(14) | POLY_CULL_NONE | POLY_ID(2));
-    hq(4, 4, 112, 30, RGB15(0, 0, 0));                 // health panel
-    hq(148, 4, 252, 20 + nstats * 10, RGB15(0, 0, 0)); // player list
+    hq(32, 4, 140, 30, RGB15(0, 0, 0));                 // health panel
+    hq(148, 4, 252, 20 + nstats * 10, RGB15(0, 0, 0));  // player list
     glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(3));
-    hudTextS(8, 7, "Health", RGB15(31, 31, 31), RGB15(1, 1, 1), 1);
-    hq(8, 18, 108, 26, RGB15(2, 2, 3));
+    hudLogoBW(16, 16, 12);
+    hudTextS(36, 7, "Health", RGB15(31, 31, 31), RGB15(1, 1, 1), 1);
+    hq(36, 18, 136, 26, RGB15(2, 2, 3));
     int hp = (int)plHealth; if (hp < 0) hp = 0; if (hp > 100) hp = 100;
     u16 hc = hp > 60 ? RGB15(8, 26, 8) : hp > 30 ? RGB15(30, 26, 5) : RGB15(29, 7, 6);
-    hq(9, 19, 9 + hp * 98 / 100.0f, 25, hc);
+    hq(37, 19, 37 + hp * 98 / 100.0f, 25, hc);
     hudTextS(152, 9, "Player", RGB15(31, 31, 31), RGB15(1, 1, 1), 1);
     for (int i = 0; i < nstats; i++) {
         hudTextS(152, 21 + i * 10, stats[i].name, RGB15(24, 28, 31), RGB15(1, 1, 1), 1);
         hudTextS(248 - strlen(stats[i].val) * 8, 21 + i * 10, stats[i].val, RGB15(31, 27, 8), RGB15(1, 1, 1), 1);
     }
+    if (cfg.fps) { char b[16]; snprintf(b, sizeof b, "FPS %d", fps); hudTextS(36, 34, b, RGB15(28, 31, 12), RGB15(1, 1, 1), 1); }
     if (msgTimer > 0) {
         glPolyFmt(POLY_ALPHA(12) | POLY_CULL_NONE | POLY_ID(4));
         if (msgKind == 1) hq(20, 70, 236, 120, RGB15(0, 0, 0)); else hq(0, 172, 256, 192, RGB15(0, 0, 0));
@@ -1570,15 +1681,28 @@ static void drawGameHud(void) {
             hudTextC(128, 178, ln, RGB15(31, 31, 31), RGB15(1, 1, 1), 1);
         }
     }
+    if (paused) {
+        glPolyFmt(POLY_ALPHA(18) | POLY_CULL_NONE | POLY_ID(7));
+        hq(0, 0, 256, 192, RGB15(0, 0, 0));
+        glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(8));
+        hudTextC(128, 84, "PAUSED", RGB15(31, 31, 31), RGB15(1, 1, 1), 3);
+        hudTextC(128, 112, "tap the logo or START to resume", RGB15(24, 28, 31), RGB15(1, 1, 1), 1);
+    }
 }
 
 // ------------------------------------------------------------- physics ----
-#define PW    0.22f
-#define PH    1.25f
-#define SPD   0.07f
-#define GRAV  0.0136f
-#define JUMP  0.21f
-#define STEP  0.30f
+// ======================= character controller (Roblox-like numbers) =======================
+// units: 1 stud = S gl units.  Walk 16 studs/s, gravity 196.2 studs/s^2, jump power 50.
+#define PW    0.22f                       // half width of the body
+#define PH    1.25f                       // body height
+#define SPD   (16.0f * S / 60.0f)         // per frame at 60 fps
+#define GRAV  (196.2f * S / 3600.0f)
+#define JUMP  (50.0f * S / 60.0f)
+#define STEP  0.30f                       // max auto-climb (1.2 studs)
+#define TERM  0.5f
+
+static float hvx, hvz;                    // smoothed horizontal velocity
+static int   onGround, landT;
 
 static void refreshNear(void) {
     nnear = 0;
@@ -1586,30 +1710,80 @@ static void refreshNear(void) {
         Part *p = &parts[i];
         if (!p->solid) continue;
         if (fabsf(p->x - px) > p->hx + 1.5f || fabsf(p->z - pz) > p->hz + 1.5f ||
-            fabsf(p->y - py) > p->hy + 3.0f) continue;
+            fabsf(p->y - py) > p->hy + 4.0f) continue;
         nearIdx[nnear++] = i;
     }
 }
-static int hits(float x, float y, float z) {
+// height of a wedge's slope above world point (x,z); high end is local -z
+static float wedgeTopAt(const Part *p, float x, float z) {
+    float lz = p->rs * (x - p->x) + p->rc * (z - p->z);
+    if (lz < -p->lhz) lz = -p->lhz;
+    if (lz > p->lhz) lz = p->lhz;
+    return p->y + p->lhy - (lz + p->lhz) / (2 * p->lhz) * 2 * p->lhy;
+}
+static int overFoot(const Part *p, float x, float z) {
+    return x + PW > p->x - p->hx && x - PW < p->x + p->hx && z + PW > p->z - p->hz && z - PW < p->z + p->hz;
+}
+static int isRamp(const Part *p) { return p->shape == SH_WEDGE && p->yawonly && p->lhz > 0.001f; }
+
+// highest surface under the feet that is not above `limit`
+static float supportAt(float x, float z, float limit) {
+    float best = -1e9f;
     for (int k = 0; k < nnear; k++) {
-        Part *p = &parts[nearIdx[k]];
-        if (!(x + PW > p->x - p->hx && x - PW < p->x + p->hx &&
-              z + PW > p->z - p->hz && z - PW < p->z + p->hz &&
-              y + PH > p->y - p->hy)) continue;
+        const Part *p = &parts[nearIdx[k]];
+        if (!overFoot(p, x, z)) continue;
+        float top = isRamp(p) ? wedgeTopAt(p, x, z) : p->y + p->hy;
+        if (top <= limit && top > best) best = top;
+    }
+    return best;
+}
+// does the body (from y+STEP up to y+PH) run into anything?  low ledges are climbable, not walls
+static int blocked(float x, float y, float z) {
+    for (int k = 0; k < nnear; k++) {
+        const Part *p = &parts[nearIdx[k]];
+        if (!overFoot(p, x, z)) continue;
         float top = p->y + p->hy;
-        if (p->shape == SH_WEDGE && p->yawonly && p->lhz > 0.001f) {
-            float lz = 1e9f;
-            for (int a = -1; a <= 1; a += 2) for (int b = -1; b <= 1; b += 2) {
-                float v = p->rs * (x + a * PW - p->x) + p->rc * (z + b * PW - p->z);
-                if (v < lz) lz = v;
-            }
-            if (lz < -p->lhz) lz = -p->lhz;
-            top = p->y + p->lhy - (lz + p->lhz) / (2 * p->lhz) * 2 * p->lhy;
+        if (isRamp(p)) {
+            top = wedgeTopAt(p, x - PW, z - PW);
+            float t2 = wedgeTopAt(p, x + PW, z - PW); if (t2 > top) top = t2;
+            t2 = wedgeTopAt(p, x - PW, z + PW); if (t2 > top) top = t2;
+            t2 = wedgeTopAt(p, x + PW, z + PW); if (t2 > top) top = t2;
         }
-        if (y < top) return 1;
+        if (top > y + STEP && p->y - p->hy < y + PH) return 1;
     }
     return 0;
 }
+// one frame of walking / jumping / falling.  (mx,mz) = unit direction or 0
+static void playerStep(float mx, float mz, float spd, int wantJump, float jumpPow) {
+    float k = onGround ? 0.55f : 0.35f;
+    hvx += (mx * spd - hvx) * k; hvz += (mz * spd - hvz) * k;
+    if (fabsf(hvx) < 0.0004f) hvx = 0;
+    if (fabsf(hvz) < 0.0004f) hvz = 0;
+    int emb = blocked(px, py, pz);
+    if (hvx != 0) { if (emb || !blocked(px + hvx, py, pz)) px += hvx; else hvx = 0; }
+    if (hvz != 0) { if (emb || !blocked(px, py, pz + hvz)) pz += hvz; else hvz = 0; }
+
+    if (onGround) {
+        float h = supportAt(px, pz, py + STEP);
+        if (h > -1e8f && h >= py - 0.16f) {
+            py = h > py ? fminf(h, py + 0.14f) : h;      // glide up, snap down
+            vy = 0;
+            if (wantJump) { vy = jumpPow + GRAV * 0.5f; onGround = 0; }
+        } else onGround = 0;                             // walked off an edge
+    }
+    if (!onGround) {
+        vy -= GRAV; if (vy < -TERM) vy = -TERM;
+        float ny = py + vy;
+        if (vy > 0) {
+            if (blocked(px, ny, pz)) vy = 0; else py = ny;
+        } else {
+            float h = supportAt(px, pz, py + 0.02f);
+            if (h > -1e8f && ny <= h) { if (vy < -0.12f) landT = 8; py = h; vy = 0; onGround = 1; }
+            else py = ny;
+        }
+    }
+}
+
 static void physicsParts(void) {
     static int rr;
     int done = 0;
@@ -1633,7 +1807,7 @@ static void physicsParts(void) {
     rr = nparts ? (rr + done + 1) % nparts : 0;
 }
 static void doRespawn(void) {
-    px = spawnX; py = spawnY; pz = spawnZ; vy = 0; plHealth = 100; needRespawn = 0; sitting = 0;
+    px = spawnX; py = spawnY; pz = spawnZ; vy = 0; plHealth = 100; needRespawn = 0; sitting = 0; hvx = hvz = 0; onGround = 0;
     luaFire("__respawned", 0);
 }
 static void checkTouches(void) {
@@ -1685,18 +1859,23 @@ int main(void) {
     setTime(14);
     setBrightness(3, 16);
     keysSetRepeat(18, 6);
+    cpuStartTiming(0);
 
     int fatOk = fatInitDefault();
-    if (fatOk) scanFiles();
+    if (fatOk) { loadCfg(); applyCfg(); scanFiles(); }
 
     int state = 0, sel = 0, frame = 0, mframe = 0, menuDirty = 1;
     float yaw = 0, pitch = 0.5f, facing = 0, walk = 0, scroll = 0, spin = 0, dist = 2.2f, swingAmp = 0, tfacing = 0;
-    int onGround = 0, lastTx = 0, lastTy = 0, blink = -1, dragging = 0, zoomDrag = 0, lastZoomI = -1, menuDrag = 0, menuTy = 0, landT = 0, lastLog = -1, lastHp = -1;
+    int menuOpen = 0, sliderRow = -1, wasMenu = 0, fpsFrames = 0, fps = 0;
+    u32 lastTick = 0;
+    int lastTx = 0, lastTy = 0, blink = -1, dragging = 0, zoomDrag = 0, lastZoomI = -1, menuDrag = 0, menuTy = 0, lastLog = -1, lastHp = -1;
     Pose pose = {0, 0, 0, 0, 0, 0};
     touchPosition t;
 
     while (1) {
         scanKeys();
+        fpsFrames++;
+        { u32 nowT = cpuGetTiming(); if (nowT - lastTick >= 32728) { fps = fpsFrames; fpsFrames = 0; lastTick = nowT; } }
         int down = keysDown(), held = keysHeld(), rep = keysDownRepeat();
         touchRead(&t);
 
@@ -1720,7 +1899,7 @@ int main(void) {
             }
             drawIcon(0, 0.9f, 1.4f, sinf(spin * 2) * 25, 0);
             hudBegin(); glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(3));
-            hudTextC(128, 140, "ROROBLOX", RGB15(31, 31, 31), RGB15(1, 2, 6), 3);
+            hudTextC(128, 140, "DSiBlox", RGB15(31, 31, 31), RGB15(1, 2, 6), 3);
             if (frame > 60) {
                 int b = (frame / 30) & 1;
                 if (b != blink || frame == 61) { blink = b; uiSplash(b); subDirty = 1; }
@@ -1754,13 +1933,13 @@ int main(void) {
                 subFlush();
                 nparts = 0; nlog = 0;
                 if (sel == 0) { strcpy(placeName, "Demo World"); freeScripts(); defaultWorld(); addLog("Demo world loaded"); }
-                else loadPlace(files[sel - 1]);
+                else loadPlace(files[sel - 1], fdir[sel - 1]);
                 luaStart();
                 px = spawnX; py = spawnY; pz = spawnZ; vy = 0; yaw = 0; pitch = 0.5f; dist = 2.2f;
                 plHealth = 100; plWalk = 16; plJump = 50; needRespawn = 0; sitting = 0; seatCool = 0; nstats = 0; jumpReq = 0;
                 memcpy(limbCol, LIMB_DEFAULT, sizeof limbCol);
                 msgTimer = 0; memset(pts, 0, sizeof pts);
-                lastLog = -1; state = 2; frame = 0; swingAmp = 0; landT = 0;
+                lastLog = -1; state = 2; frame = 0; swingAmp = 0; landT = 0; onGround = 0; hvx = hvz = 0; menuOpen = 0; wasMenu = 0;
                 continue;
             }
             if (menuDirty) { uiMenu(sel, n); subDirty = 1; menuDirty = 0; }
@@ -1791,102 +1970,114 @@ int main(void) {
                 glPopMatrix(1);
             }
             hudBegin(); glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(3));
-            hudTextC(128, 10, "ROROBLOX", RGB15(31, 31, 31), RGB15(1, 2, 6), 2);
+            hudTextC(128, 10, "DSiBlox", RGB15(31, 31, 31), RGB15(1, 2, 6), 2);
             char nm[32]; strncpy(nm, entryName(sel), 24); nm[24] = 0;
             char *dot = strrchr(nm, '.'); if (dot && sel > 0) *dot = 0;
             hudTextC(128, 156, nm, RGB15(31, 31, 31), RGB15(1, 2, 6), strlen(nm) > 14 ? 1 : 2);
             hudTextC(128, 176, sel == 0 ? "Built-in sample" : "Press A or tap PLAY", RGB15(24, 28, 31), RGB15(1, 2, 6), 1);
         } else {                                           // ================= game
-            int pad = 0;
+            int uiChanged = 0;
+            if (down & KEY_START) { menuOpen = !menuOpen; uiChanged = 1; if (!menuOpen) saveCfg(); }
+            if (menuOpen && (down & KEY_B)) { menuOpen = 0; uiChanged = 1; saveCfg(); }
             if (down & KEY_TOUCH) {
-                lastTx = t.px; lastTy = t.py;
-                zoomDrag = inRect(t.px, t.py, 220, 48, 26, 48);
-                dragging = !zoomDrag && inRect(t.px, t.py, 6, 44, 244, 56);
-                if (inRect(t.px, t.py, 6, 162, 58, 26)) { luaStop(); freeScripts(); state = 1; menuDirty = 1; continue; }
-                if (inRect(t.px, t.py, 68, 162, 80, 26)) needRespawn = 1;
-                if (inRect(t.px, t.py, 152, 162, 46, 26)) { dist += 0.4f; if (dist > 5) dist = 5; }
-                if (inRect(t.px, t.py, 202, 162, 48, 26)) { dist -= 0.4f; if (dist < 1.2f) dist = 1.2f; }
+                lastTx = t.px; lastTy = t.py; uiChanged = 1;
+                if (menuOpen) {
+                    if (inRect(t.px, t.py, 4, 4, 78, 26)) { menuOpen = 0; saveCfg(); luaStop(); freeScripts(); state = 1; menuDirty = 1; continue; }
+                    if (inRect(t.px, t.py, 89, 4, 78, 26)) { needRespawn = 1; menuOpen = 0; saveCfg(); }
+                    if (inRect(t.px, t.py, 174, 4, 78, 26)) { menuOpen = 0; saveCfg(); }
+                    int row = (t.py - 48) / 16;
+                    if (t.py >= 48 && row >= 0 && row < 8) {
+                        if (row < 2) sliderRow = row;
+                        else { int *tg[6] = {&cfg.fps, &cfg.coords, &cfg.invert, &cfg.studs, &cfg.shadows, &cfg.particles}; *tg[row - 2] ^= 1; }
+                    }
+                } else if (inRect(t.px, t.py, 0, 0, 28, 24)) {
+                    menuOpen = 1;
+                } else {
+                    zoomDrag = inRect(t.px, t.py, 220, 48, 26, 48);
+                    dragging = !zoomDrag && inRect(t.px, t.py, 6, 44, 244, 56);
+                    if (inRect(t.px, t.py, 6, 162, 58, 26)) menuOpen = 1;
+                    if (inRect(t.px, t.py, 68, 162, 80, 26)) needRespawn = 1;
+                    if (inRect(t.px, t.py, 152, 162, 46, 26)) { dist += 0.4f; if (dist > 5) dist = 5; }
+                    if (inRect(t.px, t.py, 202, 162, 48, 26)) { dist -= 0.4f; if (dist < 1.2f) dist = 1.2f; }
+                }
             }
-            if ((held & KEY_TOUCH) && zoomDrag) {
-                float q = (t.py - 60) / 24.0f; if (q < 0) q = 0; if (q > 1) q = 1;
-                dist = 1.2f + q * 3.8f;
+            if (menuOpen && (held & KEY_TOUCH) && sliderRow >= 0) {
+                int mx_ = sliderRow == 0 ? 10 : 5;
+                int v = 1 + (int)(((t.px - 160) * (mx_ - 1)) / 70.0f + 0.5f);
+                if (v < 1) v = 1;
+                if (v > mx_) v = mx_;
+                int *tgt = sliderRow == 0 ? &cfg.sens : &cfg.view;
+                if (*tgt != v) { *tgt = v; applyCfg(); uiChanged = 1; }
             }
-            if ((held & KEY_TOUCH) && dragging) {
-                yaw -= (t.px - lastTx) * 0.02f; pitch += (t.py - lastTy) * 0.015f;
-                lastTx = t.px; lastTy = t.py; pad = 1;
+            if (!(held & KEY_TOUCH)) { dragging = 0; zoomDrag = 0; sliderRow = -1; }
+            if (!menuOpen) {
+                if ((held & KEY_TOUCH) && zoomDrag) {
+                    float q = (t.py - 60) / 24.0f; if (q < 0) q = 0; if (q > 1) q = 1;
+                    dist = 1.2f + q * 3.8f;
+                }
+                if ((held & KEY_TOUCH) && dragging) {
+                    float sm = cfg.sens / 5.0f;
+                    yaw -= (t.px - lastTx) * 0.02f * sm; pitch += (t.py - lastTy) * 0.015f * sm * (cfg.invert ? -1 : 1);
+                    lastTx = t.px; lastTy = t.py;
+                }
+                if (held & KEY_L) yaw += 0.05f * (cfg.sens / 5.0f);
+                if (held & KEY_R) yaw -= 0.05f * (cfg.sens / 5.0f);
+                if (held & KEY_X) { dist -= 0.04f; if (dist < 1.2f) dist = 1.2f; }
+                if (held & KEY_Y) { dist += 0.04f; if (dist > 5) dist = 5; }
             }
-            if (!(held & KEY_TOUCH)) { dragging = 0; zoomDrag = 0; }
-            (void)pad;
-            if (held & KEY_L) yaw += 0.05f;
-            if (held & KEY_R) yaw -= 0.05f;
-            if (held & KEY_X) { dist -= 0.04f; if (dist < 1.2f) dist = 1.2f; }
-            if (held & KEY_Y) { dist += 0.04f; if (dist > 5) dist = 5; }
             if (pitch < -0.1f) pitch = -0.1f;
             if (pitch > 1.3f)  pitch = 1.3f;
 
             float fwd = 0, str = 0;
-            if (held & KEY_UP)    fwd += 1;
-            if (held & KEY_DOWN)  fwd -= 1;
-            if (held & KEY_RIGHT) str += 1;
-            if (held & KEY_LEFT)  str -= 1;
+            if (!menuOpen) {
+                if (held & KEY_UP)    fwd += 1;
+                if (held & KEY_DOWN)  fwd -= 1;
+                if (held & KEY_RIGHT) str += 1;
+                if (held & KEY_LEFT)  str -= 1;
+            }
             float sy = sinf(yaw), cy = cosf(yaw);
             float mx = -sy * fwd + cy * str, mz = -cy * fwd - sy * str;
             float ml = sqrtf(mx * mx + mz * mz);
             if (seatCool > 0) seatCool--;
 
-            refreshNear();
-            if (sitting) {
-                if ((down & KEY_A) || ml > 0) { sitting = 0; vy = JUMP * 0.8f; seatCool = 60; onGround = 0; }
-            } else {
-                if (ml > 0) { mx /= ml; mz /= ml; tfacing = atan2f(mx, mz) * 57.2958f; }
-                float spd = SPD * (plWalk / 16.0f);
-                float dx = mx * spd * (ml > 0), dz = mz * spd * (ml > 0);
-                if (dx != 0) {
-                    float nx = px + dx;
-                    if (!hits(nx, py, pz)) px = nx;
-                    else if (onGround && !hits(nx, py + STEP, pz)) { px = nx; py += STEP; }
+            if (!menuOpen) {
+                refreshNear();
+                if (sitting) {
+                    if ((down & KEY_A) || ml > 0) { sitting = 0; vy = JUMP * 0.8f; seatCool = 60; onGround = 0; hvx = hvz = 0; }
+                } else {
+                    if (ml > 0) { mx /= ml; mz /= ml; tfacing = atan2f(mx, mz) * 57.2958f; } else { mx = 0; mz = 0; }
+                    playerStep(mx, mz, SPD * (plWalk / 16.0f), (held & KEY_A) || jumpReq, JUMP * (plJump / 50.0f));
+                    jumpReq = 0;
                 }
-                if (dz != 0) {
-                    float nz = pz + dz;
-                    if (!hits(px, py, nz)) pz = nz;
-                    else if (onGround && !hits(px, py + STEP, nz)) { pz = nz; py += STEP; }
-                }
-                if (((held & KEY_A) || jumpReq) && onGround) { vy = JUMP * (plJump / 50.0f); onGround = 0; }
-                jumpReq = 0;
-                vy -= GRAV; if (vy < -0.5f) vy = -0.5f;
-                float ny = py + vy;
-                if (!hits(px, ny, pz)) { py = ny; onGround = 0; }
-                else { if (vy < -0.12f) landT = 8; if (vy < 0) onGround = 1; vy = 0; }
+
+                physicsParts();
+                checkTouches();
+                updateEffects();
+                luaTick();
+                if (msgTimer > 0) msgTimer--;
+                if (py < -40 || (down & KEY_SELECT)) needRespawn = 1;
+                if (needRespawn) doRespawn();
+
+                // ---- animation ----
+                float df = tfacing - facing; while (df > 180) df -= 360; while (df < -180) df += 360;
+                facing += df * 0.3f;
+                float moving = (ml > 0 && !sitting) ? 1.0f : 0.0f;
+                swingAmp = lerp(swingAmp, moving, 0.25f);
+                walk += 0.32f * swingAmp * (plWalk / 16.0f);
+                float sw = sinf(walk) * 48.0f * swingAmp;
+                float tLegL = sw, tLegR = -sw, tArmL = -sw * 0.9f, tArmR = sw * 0.9f, tSpread = 2, tBob = fabsf(sinf(walk)) * 0.04f * swingAmp;
+                float br = sinf(frame * 0.07f);
+                if (swingAmp < 0.2f) { tArmL = tArmR = 0; tSpread = 3 + br * 2.5f; tBob = br * 0.008f; }
+                if (sitting) { tLegL = tLegR = -88; tArmL = tArmR = -22; tSpread = 4; tBob = -0.02f; }
+                else if (!onGround) {
+                    if (vy > 0) { tArmL = tArmR = -165; tLegL = -12; tLegR = 10; tSpread = 22; }
+                    else { tArmL = tArmR = -25; tLegL = 18; tLegR = -14; tSpread = 55; }
+                } else if (landT > 0) { landT--; tBob = -0.07f; tLegL = tLegR = -10; }
+                float k = 0.35f;
+                pose.legL = lerp(pose.legL, tLegL, k); pose.legR = lerp(pose.legR, tLegR, k);
+                pose.armL = lerp(pose.armL, tArmL, k); pose.armR = lerp(pose.armR, tArmR, k);
+                pose.spread = lerp(pose.spread, tSpread, k); pose.bob = lerp(pose.bob, tBob, 0.4f);
             }
-
-            physicsParts();
-            checkTouches();
-            updateEffects();
-            luaTick();
-            if (msgTimer > 0) msgTimer--;
-            if (py < -40 || (down & KEY_SELECT)) needRespawn = 1;
-            if (needRespawn) doRespawn();
-            if (down & KEY_START) { luaStop(); freeScripts(); state = 1; menuDirty = 1; continue; }
-
-            // ---- animation ----
-            float df = tfacing - facing; while (df > 180) df -= 360; while (df < -180) df += 360;
-            facing += df * 0.3f;
-            float moving = (ml > 0 && !sitting) ? 1.0f : 0.0f;
-            swingAmp = lerp(swingAmp, moving, 0.25f);
-            walk += 0.32f * swingAmp * (plWalk / 16.0f);
-            float sw = sinf(walk) * 48.0f * swingAmp;
-            float tLegL = sw, tLegR = -sw, tArmL = -sw * 0.9f, tArmR = sw * 0.9f, tSpread = 2, tBob = fabsf(sinf(walk)) * 0.04f * swingAmp;
-            float br = sinf(frame * 0.07f);
-            if (swingAmp < 0.2f) { tArmL = tArmR = 0; tSpread = 3 + br * 2.5f; tBob = br * 0.008f; }
-            if (sitting) { tLegL = tLegR = -88; tArmL = tArmR = -22; tSpread = 4; tBob = -0.02f; }
-            else if (!onGround) {
-                if (vy > 0) { tArmL = tArmR = -165; tLegL = -12; tLegR = 10; tSpread = 22; }
-                else { tArmL = tArmR = -25; tLegL = 18; tLegR = -14; tSpread = 55; }
-            } else if (landT > 0) { landT--; tBob = -0.07f; tLegL = tLegR = -10; }
-            float k = 0.35f;
-            pose.legL = lerp(pose.legL, tLegL, k); pose.legR = lerp(pose.legR, tLegR, k);
-            pose.armL = lerp(pose.armL, tArmL, k); pose.armR = lerp(pose.armR, tArmR, k);
-            pose.spread = lerp(pose.spread, tSpread, k); pose.bob = lerp(pose.bob, tBob, 0.4f);
 
             // ---- render ----
             float cx = px + sy * cosf(pitch) * dist;
@@ -1895,7 +2086,7 @@ int main(void) {
             render3dBase();
             gluLookAt(cx, cyy, cz, px, py + 0.7f, pz, 0, 1, 0);
             drawWorld(px, py, pz);
-            if (onGround && !sitting) {
+            if (cfg.shadows && onGround && !sitting) {
                 glBindTexture(0, 0);
                 glPolyFmt(POLY_ALPHA(12) | POLY_CULL_NONE | POLY_ID(6));
                 glPushMatrix(); glTranslatef(px, py + 0.012f, pz);
@@ -1905,13 +2096,16 @@ int main(void) {
                 glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(1));
             }
             drawCharacter(px, py, pz, facing, &pose);
-            drawParticles(yaw);
-            drawGameHud();
+            if (cfg.particles) drawParticles(yaw);
+            drawGameHud(menuOpen, fps);
 
             int zi = (int)(dist * 10);
-            if ((frame % 20) == 0 || nlog != lastLog || (int)plHealth != lastHp || zi != lastZoomI || (down & KEY_TOUCH)) {
+            if (menuOpen) {
+                if (uiChanged || !wasMenu) { uiPause(); subDirty = 1; }
+            } else if (wasMenu || (frame % 20) == 0 || nlog != lastLog || (int)plHealth != lastHp || zi != lastZoomI || (down & KEY_TOUCH)) {
                 uiGame(nlog, dist); subDirty = 1; lastLog = nlog; lastHp = (int)plHealth; lastZoomI = zi;
             }
+            wasMenu = menuOpen;
         }
 
         glFlush(0);
