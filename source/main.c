@@ -9,6 +9,14 @@
 #include <fat.h>
 #include <dirent.h>
 #include <sys/stat.h>
+#include <errno.h>
+#ifdef HAVE_DSWIFI
+#include <dswifi9.h>
+#include <sys/socket.h>
+#include <sys/ioctl.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -58,9 +66,9 @@ static struct { char name[16]; char val[12]; } stats[4];
 static int  nstats, jumpReq;
 typedef struct { int sens, view, fps, coords, invert, studs, shadows, particles; } Cfg;
 static Cfg cfg = {5, 5, 0, 1, 0, 1, 1, 1};
-static float viewWin = 7.5f;
+static float viewWin = 15.0f;
 static int   maxDraw = 150;
-static void applyCfg(void) { viewWin = 3.5f + (cfg.view - 1) * 1.0f; maxDraw = 90 + cfg.view * 12; }
+static void applyCfg(void) { viewWin = 3.0f + (cfg.view - 1) * 3.0f; maxDraw = 90 + cfg.view * 12; }   // 12..60 studs
 static void saveCfg(void) { FILE *f = fopen("/DSiBlox/settings.cfg", "wb"); if (f) { fwrite(&cfg, sizeof cfg, 1, f); fclose(f); } }
 static void loadCfg(void) {
     FILE *f = fopen("/DSiBlox/settings.cfg", "rb");
@@ -94,6 +102,11 @@ static float px, py, pz, vy;
 static float plHealth = 100, plWalk = 16, plJump = 50;
 static int   needRespawn, sitting, seatCool;
 static int   nearIdx[160], nnear;
+typedef struct { char who[16]; char text[64]; int age; } ChatMsg;
+static ChatMsg chatLog[8];
+static int   nchat, extraLoad, chatOpen;
+static float camE[3], camF[3], camR[3], camU[3];
+static void subFlush(void);
 
 static void addLog(const char *m) {
     if (nlog == MAXLOG) { memmove(logbuf[0], logbuf[1], 32 * (MAXLOG - 1)); nlog--; }
@@ -278,7 +291,11 @@ static void sChar(int x, int y, int ch, u16 col, int sc) {
 static void sText(int x, int y, const char *s, u16 col, int sc) { for (; *s; s++, x += 8 * sc) sChar(x, y, *s, col, sc); }
 static void sTextS(int x, int y, const char *s, u16 col, u16 sh, int sc) { sText(x + sc, y + sc, s, sh, sc); sText(x, y, s, col, sc); }
 static int sTextW(const char *s, int sc) { return (int)strlen(s) * 8 * sc; }
-static void sTextC(int cx, int y, const char *s, u16 col, u16 sh, int sc) { sTextS(cx - sTextW(s, sc) / 2, y, s, col, sh, sc); }
+static void sTextC(int cx, int y, const char *s, u16 col, u16 sh, int sc) {
+    char b[40]; int mx = 248 / (8 * sc); if (mx > 38) mx = 38;
+    strncpy(b, s, mx); b[mx] = 0;
+    sTextS(cx - sTextW(b, sc) / 2, y, b, col, sh, sc);
+}
 static void sIcon(int x, int y, int size) {   // size 32 or 16 (nearest)
     int step = size == 32 ? 1 : 2;
     for (int j = 0; j < size; j++)
@@ -358,7 +375,7 @@ static void uiMenu(int sel, int n) {
     sRect(0, 24, 256, 1, C16(14, 48, 100));
     sIcon(4, 4, 16);
     sTextS(24, 8, "DSiBlox", WHITE16, C16(15, 40, 90), 1);
-    sText(168, 8, "My Games", C16(215, 232, 255), 1);
+    sBtn(150, 3, 102, 18, "MULTIPLAYER", 1);
     int first = menuFirst(sel);
     for (int i = 0; i < 3; i++) {
         int e = first + i; if (e >= n) break;
@@ -381,19 +398,20 @@ static void uiMenu(int sel, int n) {
     if (first > 0) sText(124, 27, "^", C16(40, 90, 170), 1);
     if (first + 3 < n) sText(124, 168, "v", C16(40, 90, 170), 1);
     sGrad(0, 176, 256, 16, 60, 66, 82, 34, 38, 50);
-    sText(6, 180, "A:play  SELECT:refresh", C16(225, 232, 245), 1);
+    sText(6, 180, "A:play  Y:online  SEL:scan", C16(225, 232, 245), 1);
     char pg[16]; snprintf(pg, sizeof pg, "%d/%d", sel + 1, n);
     sText(250 - sTextW(pg, 1), 180, pg, C16(255, 210, 90), 1);
 }
 
-static void uiGame(int logN, float dist) {
+static void uiGame(int logN, float dist, int online) {
     sGrad(0, 0, 256, 192, 44, 50, 64, 22, 25, 33);
     sGrad(0, 0, 256, 22, 76, 146, 226, 30, 86, 162);
     sLogoBW(14, 11, 10);
     char nm[32]; strncpy(nm, placeName, 22); nm[22] = 0;
     char *dot = strrchr(nm, '.'); if (dot) *dot = 0;
     sTextS(30, 7, nm, WHITE16, C16(15, 40, 90), 1);
-    sText(188, 7, "tap logo", C16(205, 225, 255), 1);
+    if (online >= 0) { char ob[24]; snprintf(ob, sizeof ob, "ONLINE %d", online); sText(250 - sTextW(ob, 1), 7, ob, C16(170, 255, 170), 1); }
+    else sText(188, 7, "tap logo", C16(205, 225, 255), 1);
     // health
     sText(8, 28, "Health", C16(220, 225, 235), 1);
     int hp = (int)plHealth; if (hp < 0) hp = 0; if (hp > 100) hp = 100;
@@ -425,8 +443,7 @@ static void uiGame(int logN, float dist) {
     // buttons
     sBtn(6, 162, 58, 26, "MENU", 2);
     sBtn(68, 162, 80, 26, "RESPAWN", 0);
-    sBtn(152, 162, 46, 26, "ZOOM-", 2);
-    sBtn(202, 162, 48, 26, "ZOOM+", 2);
+    sBtn(152, 162, 98, 26, "CHAT", online >= 0 ? 1 : 2);
 }
 
 static void uiPause(void) {
@@ -447,7 +464,7 @@ static void uiPause(void) {
             sRect(160, y + 6, 70, 3, C16(120, 132, 160));
             sRect(160, y + 6, (v - 1) * 70 / (mx - 1), 3, C16(255, 210, 90));
             sRRect(160 + (v - 1) * 70 / (mx - 1) - 3, y + 2, 7, 11, C16(255, 255, 255));
-            char nb[8]; snprintf(nb, sizeof nb, "%d", v);
+            char nb[8]; snprintf(nb, sizeof nb, "%d", i == 1 ? v * 12 : v);
             sText(238, y + 3, nb, C16(255, 225, 120), 1);
         } else {
             int on = tog[i - 2];
@@ -457,6 +474,596 @@ static void uiPause(void) {
     }
     sText(8, 180, "START or B: resume", C16(140, 150, 175), 1);
 }
+
+// ---------------------------------------------------------------- loading ----
+static void uiLoading(const char *title, const char *step, int pct) {
+    static const char *TIPS[4] = {"Tip: START or the logo = menu", "Tip: drag the pad to look around", "Tip: hold A to keep jumping", "Tip: X / Y also zoom the camera"};
+    sGrad(0, 0, 256, 192, 238, 245, 252, 188, 211, 238);
+    sGrad(0, 0, 256, 24, 76, 146, 226, 28, 84, 160);
+    sRect(0, 24, 256, 1, C16(14, 48, 100));
+    sLogoBW(14, 12, 10);
+    sTextS(30, 8, "DSiBlox", WHITE16, C16(15, 40, 90), 1);
+    sTextC(128, 42, "Loading", C16(30, 80, 160), WHITE16, 2);
+    char nm[40]; strncpy(nm, title, 30); nm[30] = 0;
+    char *dot = strrchr(nm, '.'); if (dot && dot != nm) *dot = 0;
+    sTextC(128, 68, nm, C16(20, 45, 95), WHITE16, 1);
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    sRRect(28, 96, 200, 20, C16(60, 80, 120));
+    sRect(30, 98, 196, 16, C16(255, 255, 255));
+    if (pct > 0) sGrad(30, 98, pct * 196 / 100, 16, 130, 210, 255, 40, 130, 230);
+    char pc[8]; snprintf(pc, sizeof pc, "%d%%", pct);
+    sTextC(128, 102, pc, C16(20, 45, 95), 0, 1);
+    sTextC(128, 126, step, C16(60, 80, 120), WHITE16, 1);
+    unsigned h = 0; for (const char *c = title; *c; c++) h += (unsigned char)*c;
+    sTextC(128, 172, TIPS[h & 3], C16(90, 110, 150), 0, 1);
+}
+
+// ------------------------------------------------------------ multiplayer ----
+static void uiMPHeader(const char *title) {
+    sGrad(0, 0, 256, 192, 238, 245, 252, 188, 211, 238);
+    sGrad(0, 0, 256, 24, 76, 146, 226, 28, 84, 160);
+    sRect(0, 24, 256, 1, C16(14, 48, 100));
+    sLogoBW(14, 12, 10);
+    sTextS(30, 8, title, WHITE16, C16(15, 40, 90), 1);
+}
+static void uiMPProgress(const char *l1, const char *l2, int pct, int spin) {
+    uiMPHeader("MULTIPLAYER");
+    char dots[5] = "....";
+    dots[(spin / 15) % 4] = 0;
+    sTextC(128, 50, "Connecting", C16(30, 80, 160), WHITE16, 2);
+    sTextC(128, 76, l1, C16(20, 45, 95), WHITE16, 1);
+    sTextC(128, 90, dots, C16(60, 100, 170), 0, 1);
+    sTextC(128, 104, l2, C16(90, 110, 150), 0, 1);
+    if (pct >= 0) {
+        sRRect(28, 124, 200, 18, C16(60, 80, 120));
+        sRect(30, 126, 196, 14, C16(255, 255, 255));
+        if (pct > 0) sGrad(30, 126, (pct > 100 ? 100 : pct) * 196 / 100, 14, 130, 210, 255, 40, 130, 230);
+    }
+    sBtn(88, 160, 80, 26, "CANCEL", 2);
+}
+static void uiMPFail(int kind, const char *ip) {
+    uiMPHeader("MULTIPLAYER");
+    const u16 DK = C16(30, 45, 80), HI = C16(190, 40, 40), GR = C16(90, 105, 135);
+    int y = 30;
+    #define LN(col, str) do { sText(8, y, str, col, 1); y += 9; } while (0)
+    if (kind == 2) {
+        sText(8, y, "No DSiBlox server found.", HI, 1); y += 11;
+        LN(DK, "1. On a PC/phone on the SAME");
+        LN(DK, "   Wi-Fi, run this command:");
+        sRect(8, y - 1, 240, 10, C16(30, 36, 50)); sText(12, y, "python dsiblox_server.py", C16(130, 255, 150), 1); y += 11;
+        LN(GR, "   (Mac/Linux: python3)");
+        LN(DK, "2. No Python? Install it:");
+        LN(GR, "   PC/Mac: python.org");
+        LN(GR, "   Android: Termux app");
+        LN(GR, "   iPhone: a-Shell app");
+        LN(DK, "3. Server running? Check:");
+        LN(GR, " - same Wi-Fi (not Guest)");
+        LN(GR, " - Python allowed by firewall");
+        LN(GR, " - or ENTER IP: type the IP");
+        LN(GR, "   the server prints");
+    } else if (kind == 1) {
+        sText(8, y, "Could not connect to Wi-Fi.", HI, 1); y += 12;
+        LN(DK, "DSiBlox uses the Wi-Fi saved");
+        LN(DK, "in your DS: set up a network");
+        LN(DK, "in System Settings (DSi) or");
+        LN(DK, "the old DS Wi-Fi settings.");
+        y += 6;
+        LN(GR, "Tip: use a 2.4GHz network.");
+        LN(GR, "Old DS mode: open or WEP only.");
+        y += 6;
+        LN(DK, "melonDS: needs a real DS");
+        LN(DK, "firmware with Wi-Fi settings");
+        LN(DK, "saved in it.");
+    } else if (kind == 3) {
+        sText(8, y, "Found Wi-Fi, but no server.", HI, 1); y += 12;
+        char b[40]; snprintf(b, sizeof b, "Could not reach %s", ip);
+        LN(DK, b);
+        y += 4;
+        LN(DK, "- Is the server still running?");
+        LN(DK, "  python dsiblox_server.py");
+        LN(DK, "- Same Wi-Fi network?");
+        LN(DK, "- Firewall: allow Python /");
+        LN(DK, "  ports 7777 TCP, 7778 UDP");
+        LN(DK, "- Wrong IP? tap ENTER IP");
+    } else if (kind == 4) {
+        sText(8, y, "This server is full.", HI, 1); y += 12;
+        LN(DK, "Up to 8 players can join.");
+        LN(DK, "Try again in a moment.");
+    } else if (kind == 5) {
+        sText(8, y, "Place download failed.", HI, 1); y += 12;
+        LN(DK, "The place may be too big for");
+        LN(DK, "the DS (max 1.5 MB) or the");
+        LN(DK, "connection dropped.");
+        LN(DK, "Try again, or host a smaller");
+        LN(DK, "place with --place.");
+    } else {
+        sText(8, y, "Multiplayer not available.", HI, 1); y += 12;
+        LN(DK, "This build has no Wi-Fi code.");
+        LN(DK, "Rebuild from GitHub with the");
+        LN(DK, "updated Makefile + build.yml.");
+    }
+    #undef LN
+    sBtn(4, 164, 78, 24, "RETRY", 0);
+    if (kind == 2 || kind == 3) sBtn(89, 164, 78, 24, "ENTER IP", 1);
+    sBtn(174, 164, 78, 24, "BACK", 2);
+}
+
+// ---------------------------------------------------------- on-screen keyboard ----
+typedef struct { int x, y, w, code; char lab[6]; } Key;
+static Key kbKeys[64]; static int nkb;
+static void kbAdd(int x, int y, int w, int code, const char *lab) {
+    if (nkb >= 64) return;
+    kbKeys[nkb].x = x; kbKeys[nkb].y = y; kbKeys[nkb].w = w; kbKeys[nkb].code = code;
+    strncpy(kbKeys[nkb].lab, lab, 5); kbKeys[nkb].lab[5] = 0; nkb++;
+}
+static void kbBuild(void) {
+    const char *R[3] = {"1234567890", "qwertyuiop", "asdfghjkl."};
+    nkb = 0;
+    for (int r = 0; r < 3; r++)
+        for (int i = 0; i < 10; i++) { char l[2] = {R[r][i], 0}; kbAdd(8 + i * 24, 100 + r * 18, 24, R[r][i], l); }
+    kbAdd(8, 154, 36, 1, "SHF");
+    const char *z = "zxcvbnm";
+    for (int i = 0; i < 7; i++) { char l[2] = {z[i], 0}; kbAdd(44 + i * 24, 154, 24, z[i], l); }
+    kbAdd(212, 154, 36, 8, "DEL");
+    kbAdd(8, 172, 24, ',', ","); kbAdd(32, 172, 24, '!', "!");
+    kbAdd(56, 172, 96, ' ', "SPACE"); kbAdd(152, 172, 24, '?', "?"); kbAdd(176, 172, 72, 13, "ENTER");
+}
+// returns the typed character, 8 = delete, 13 = enter, 1 = shift, 0 = nothing
+static int kbAt(int tx, int ty, int shift) {
+    for (int i = 0; i < nkb; i++) {
+        Key *k = &kbKeys[i];
+        if (tx >= k->x && tx < k->x + k->w - 1 && ty >= k->y && ty < k->y + 17) {
+            int c = k->code;
+            if (shift && c >= 'a' && c <= 'z') c -= 32;
+            return c;
+        }
+    }
+    return 0;
+}
+static void uiKeys(int shift, int hot, int ipMode) {
+    sRect(0, 97, 256, 95, C16(40, 46, 60));
+    for (int i = 0; i < nkb; i++) {
+        Key *k = &kbKeys[i];
+        int c = k->code, special = c < 32;
+        int dim = ipMode && !special && !(c >= '0' && c <= '9') && c != '.' && c != ' ';
+        int on = (hot && hot == (shift && c >= 'a' && c <= 'z' ? c - 32 : c)) || (c == 1 && shift);
+        u16 border = C16(20, 24, 34);
+        sRRect(k->x, k->y, k->w - 1, 17, border);
+        if (on) sRect(k->x + 1, k->y + 1, k->w - 3, 15, C16(255, 210, 90));
+        else if (dim) sRect(k->x + 1, k->y + 1, k->w - 3, 15, C16(60, 66, 80));
+        else sGrad(k->x + 1, k->y + 1, k->w - 3, 15, special ? 150 : 215, special ? 160 : 222, special ? 190 : 235, special ? 95 : 160, special ? 105 : 170, special ? 135 : 190);
+        char l[6]; strncpy(l, k->lab, 5); l[5] = 0;
+        if (shift && l[1] == 0 && l[0] >= 'a' && l[0] <= 'z') l[0] -= 32;
+        sTextC(k->x + (k->w - 1) / 2, k->y + 5, l, dim ? C16(110, 116, 130) : C16(20, 26, 40), 0, 1);
+    }
+}
+static void uiChat(const char *input, int shift, int hot, int blink, const char *where, int online) {
+    sGrad(0, 0, 256, 97, 28, 32, 42, 18, 20, 28);
+    sGrad(0, 0, 256, 15, 76, 146, 226, 30, 86, 162);
+    char t[40]; snprintf(t, sizeof t, "CHAT  %d online", online); (void)where;
+    sTextS(6, 4, t, WHITE16, C16(15, 40, 90), 1);
+    sText(190, 4, "B: close", C16(205, 225, 255), 1);
+    // newest messages at the bottom, each wrapped at 31 characters
+    int lines = 0; char ln[8][34]; u16 lc[8]; int n = 0;
+    for (int m = nchat - 1; m >= 0 && lines < 7; m--) {
+        char full[96]; snprintf(full, sizeof full, "%s%s%s", chatLog[m].who[0] == '*' ? "" : chatLog[m].who, chatLog[m].who[0] == '*' ? "" : ": ", chatLog[m].text);
+        int len = (int)strlen(full), rows = len > 31 ? 2 : 1;
+        if (lines + rows > 7) break;
+        for (int r = rows - 1; r >= 0; r--) { strncpy(ln[n], full + r * 31, 31); ln[n][31] = 0; lc[n] = chatLog[m].who[0] == '*' ? C16(255, 215, 120) : WHITE16; n++; }
+        lines += rows;
+    }
+    for (int i = 0; i < n; i++) sText(4, 17 + (6 - i) * 8 + 0, ln[i], lc[i], 1);
+    sRRect(4, 76, 248, 18, C16(10, 12, 18));
+    sRect(6, 78, 244, 14, C16(250, 252, 255));
+    int len = (int)strlen(input);
+    const char *shown = len > 28 ? input + (len - 28) : input;
+    sText(8, 81, shown, C16(20, 26, 40), 1);
+    if (blink) sRect(8 + (int)strlen(shown) * 8, 80, 2, 10, C16(60, 100, 200));
+    char cn[8]; snprintf(cn, sizeof cn, "%d", len); sText(250 - sTextW(cn, 1), 81, cn, C16(150, 158, 175), 1);
+    uiKeys(shift, hot, 0);
+}
+static void uiIPEntry(const char *input, int hot, int blink) {
+    uiMPHeader("ENTER SERVER IP");
+    sBtn(196, 3, 56, 18, "BACK", 2);
+    sTextC(128, 36, "Type the IP your server shows", C16(30, 45, 80), 0, 1);
+    sTextC(128, 47, "(example: 192.168.1.23)", C16(110, 125, 155), 0, 1);
+    sRRect(24, 62, 208, 26, C16(40, 70, 130));
+    sRect(26, 64, 204, 22, WHITE16);
+    sTextC(128, 70, input, C16(20, 26, 40), 0, 2);
+    if (blink) sRect(128 + (int)strlen(input) * 8 + 1, 67, 2, 16, C16(60, 100, 200));
+    uiKeys(0, hot, 1);
+}
+
+// ======================= multiplayer client =======================
+// Runs on the DS with dswifi sockets (HAVE_DSWIFI) and on a PC with plain sockets (HOST_TEST, used for testing).
+#if defined(HAVE_DSWIFI) || defined(HOST_TEST)
+#define NET_REAL 1
+#else
+#define NET_REAL 0
+#define closesocket(s) ((void)(s))
+#endif
+#define NET_PORT  7777
+#define DISC_PORT 7778
+#define MAXRP     8
+
+enum { MP_OFF = 0, MP_WIFI, MP_FIND, MP_CONNECT, MP_PLACE, MP_READY, MP_ON, MP_FAIL };
+enum { F_NONE = 0, F_WIFI, F_NOSERVER, F_CONNECT, F_FULL, F_PLACE, F_DROPPED, F_NOLIB };
+
+typedef struct {
+    u8 used; int id; char name[16];
+    float x, y, z, tx, ty, tz, yaw, tyaw, walk, swing;
+    int st, fresh; u16 col[6];
+} RemotePlayer;
+
+static RemotePlayer rp[MAXRP];
+static int  mpStage, mpFail, mpTick, mpLost, mpDirty;
+static char mpMsg[64], mpMsg2[64];
+static int  mpPct = -1;
+static char srvIP[24], savedIP[24], srvName[32], myName[16] = "Player";
+static int  srvPort = NET_PORT, srvPlayers, srvMax, myId;
+static int  sockT = -1, sockU = -1;
+static char inb[4096]; static int inl;
+static char outb[1024]; static int outl;
+static int  welcomed, infoGot, rawMode, placeAsked, discTries, wifiUp, wifiT0, pingT;
+static char placeNm[48]; static int placeSz, placeGot;
+static char *placeBuf;
+
+static const u16 SHIRT[8] = {RGB15(24, 4, 4), RGB15(4, 20, 6), RGB15(25, 16, 2), RGB15(18, 5, 24), RGB15(2, 22, 24), RGB15(28, 8, 18), RGB15(26, 26, 5), RGB15(12, 12, 12)};
+static const u16 PANTS[4] = {RGB15(3, 6, 14), RGB15(4, 4, 4), RGB15(14, 8, 3), RGB15(9, 18, 9)};
+
+static int chatSeq;
+static void chatAdd(const char *who, const char *text) {
+    chatSeq++;
+    if (nchat == 8) { memmove(&chatLog[0], &chatLog[1], sizeof(ChatMsg) * 7); nchat--; }
+    strncpy(chatLog[nchat].who, who, 15); chatLog[nchat].who[15] = 0;
+    strncpy(chatLog[nchat].text, text, 63); chatLog[nchat].text[63] = 0;
+    chatLog[nchat].age = 0;
+    nchat++;
+}
+
+// ---- remote players ----
+static RemotePlayer *rpFind(int id) { for (int i = 0; i < MAXRP; i++) if (rp[i].used && rp[i].id == id) return &rp[i]; return NULL; }
+static void rpAdd(int id, const char *name) {
+    if (rpFind(id)) return;
+    for (int i = 0; i < MAXRP; i++)
+        if (!rp[i].used) {
+            memset(&rp[i], 0, sizeof rp[i]);
+            rp[i].used = 1; rp[i].id = id;
+            strncpy(rp[i].name, name, 15); rp[i].name[15] = 0;
+            u16 skin = (id % 3 == 0) ? RGB15(30, 25, 6) : (id % 3 == 1) ? RGB15(24, 17, 9) : RGB15(31, 22, 15);
+            rp[i].col[0] = rp[i].col[2] = rp[i].col[3] = skin;
+            rp[i].col[1] = SHIRT[id % 8];
+            rp[i].col[4] = rp[i].col[5] = PANTS[(id / 2) % 4];
+            return;
+        }
+}
+static void rpRemove(int id) { RemotePlayer *r = rpFind(id); if (r) r->used = 0; }
+static int rpCount(void) { int n = 0; for (int i = 0; i < MAXRP; i++) if (rp[i].used) n++; return n; }
+static void rpUpdate(void) {
+    for (int i = 0; i < MAXRP; i++) {
+        RemotePlayer *r = &rp[i];
+        if (!r->used) continue;
+        float dx = r->tx - r->x, dz = r->tz - r->z;
+        r->x += dx * 0.35f; r->y += (r->ty - r->y) * 0.35f; r->z += dz * 0.35f;
+        float dy = r->tyaw - r->yaw; while (dy > 180) dy -= 360; while (dy < -180) dy += 360;
+        r->yaw += dy * 0.3f;
+        int moving = (r->st == 1) && (fabsf(dx) + fabsf(dz) > 0.004f || r->st == 1);
+        r->swing += ((moving ? 1.0f : 0.0f) - r->swing) * 0.25f;
+        r->walk += 0.32f * r->swing;
+    }
+}
+
+// ---- line protocol ----
+static char *tok(char **p) {
+    char *s = *p; while (*s == ' ') s++;
+    if (!*s) { *p = s; return NULL; }
+    char *e = s; while (*e && *e != ' ') e++;
+    if (*e) *e++ = 0;
+    *p = e; return s;
+}
+static int tint(char **p) { char *t = tok(p); return t ? atoi(t) : 0; }
+static void netClose(void);
+static void mpFailTo(int kind);
+
+static void netHandleLine(char *ln) {
+    char *p = ln; char *cmd = tok(&p);
+    if (!cmd) return;
+    if (!strcmp(cmd, "S")) {
+        int id = tint(&p); RemotePlayer *r = rpFind(id);
+        if (!r) return;
+        float x = tint(&p) / 10.0f * S, y = tint(&p) / 10.0f * S, z = tint(&p) / 10.0f * S;
+        r->tyaw = (float)tint(&p); r->st = tint(&p);
+        r->tx = x; r->ty = y; r->tz = z;
+        if (!r->fresh) { r->x = x; r->y = y; r->z = z; r->yaw = r->tyaw; r->fresh = 1; }
+    } else if (!strcmp(cmd, "J")) {
+        int id = tint(&p); char *n = tok(&p);
+        if (n) rpAdd(id, n);
+    } else if (!strcmp(cmd, "Q")) {
+        rpRemove(tint(&p));
+    } else if (!strcmp(cmd, "C")) {
+        tint(&p); char *who = tok(&p);
+        while (*p == ' ') p++;
+        if (who && *p) chatAdd(who, p);
+    } else if (!strcmp(cmd, "SYS")) {
+        while (*p == ' ') p++;
+        if (*p) chatAdd("*", p);
+    } else if (!strcmp(cmd, "WELCOME")) {
+        myId = tint(&p); tint(&p);
+        while (*p == ' ') p++;
+        strncpy(srvName, p, 31); srvName[31] = 0;
+        welcomed = 1;
+    } else if (!strcmp(cmd, "PLACEINFO")) {
+        char *n = tok(&p);
+        strncpy(placeNm, n ? n : "NONE", 47); placeNm[47] = 0;
+        placeSz = tint(&p); infoGot = 1;
+    } else if (!strcmp(cmd, "PLACE")) {
+        char *n = tok(&p); int size = tint(&p);
+        (void)n;
+        if (size <= 0) { placeSz = 0; placeGot = 0; rawMode = 0; }
+        else {
+            free(placeBuf); placeBuf = (char *)malloc(size + 1);
+            if (!placeBuf) { mpFailTo(F_PLACE); return; }
+            placeSz = size; placeGot = 0; rawMode = 1;
+        }
+    } else if (!strcmp(cmd, "ERR")) {
+        if (strstr(p, "full")) mpFailTo(F_FULL); else mpFailTo(F_CONNECT);
+    }
+}
+static void netProcess(void) {
+    for (;;) {
+        if (rawMode) {
+            int need = placeSz - placeGot, take = inl < need ? inl : need;
+            if (take > 0 && placeBuf) { memcpy(placeBuf + placeGot, inb, take); placeGot += take; memmove(inb, inb + take, inl - take); inl -= take; }
+            if (placeGot >= placeSz) rawMode = 0; else break;
+            continue;
+        }
+        char *nl = (char *)memchr(inb, '\n', inl);
+        if (!nl) { if (inl >= (int)sizeof inb - 1) inl = 0; break; }
+        *nl = 0;
+        char line[256]; strncpy(line, inb, 255); line[255] = 0;
+        int used = (int)(nl - inb) + 1; memmove(inb, inb + used, inl - used); inl -= used;
+        netHandleLine(line);
+    }
+}
+
+// ---- sockets ----
+static int wouldBlock(int e) { return e == EWOULDBLOCK || e == EAGAIN || e == ENOTCONN || e == EINPROGRESS || e == EALREADY || e == EINTR; }
+static void netClose(void) {
+    if (sockT >= 0) { closesocket(sockT); sockT = -1; }
+    if (sockU >= 0) { closesocket(sockU); sockU = -1; }
+    inl = outl = 0; welcomed = infoGot = rawMode = 0;
+}
+static void mpFailTo(int kind) { netClose(); mpFail = kind; mpStage = MP_FAIL; mpDirty = 1; }
+static void netSendLine(const char *s) {
+    int n = (int)strlen(s);
+    if (outl + n + 1 > (int)sizeof outb) return;
+    memcpy(outb + outl, s, n); outl += n; outb[outl++] = '\n';
+}
+#if NET_REAL
+static int netFlush(void) {
+    if (sockT < 0 || outl == 0) return 0;
+    int n = send(sockT, outb, outl, 0);
+    if (n > 0) { memmove(outb, outb + n, outl - n); outl -= n; return 0; }
+    if (n < 0 && !wouldBlock(errno)) return -1;
+    return 0;
+}
+static int netPump(void) {      // 0 = fine, -1 = connection closed / failed
+    if (sockT < 0) return -1;
+    for (int k = 0; k < 10; k++) {
+        int room = (int)sizeof inb - inl;
+        if (room < 64) { netProcess(); room = (int)sizeof inb - inl; if (room < 64) return 0; }
+        int n = recv(sockT, inb + inl, room, 0);
+        if (n > 0) { inl += n; netProcess(); continue; }
+        if (n == 0) return -1;
+        if (wouldBlock(errno)) return 0;
+        return -1;
+    }
+    return 0;
+}
+static void setNB(int s) { unsigned long nb = 1; ioctl(s, FIONBIO, &nb); }
+#else
+static int netFlush(void) { return 0; }
+static int netPump(void) { return -1; }
+#endif
+static void ipStr(unsigned long addr, char *out) {
+    const unsigned char *b = (const unsigned char *)&addr;
+    snprintf(out, 24, "%u.%u.%u.%u", b[0], b[1], b[2], b[3]);
+}
+static void saveServerIP(void) { FILE *f = fopen("/DSiBlox/server.txt", "wb"); if (f) { fwrite(savedIP, 1, strlen(savedIP), f); fclose(f); } }
+static void loadServerIP(void) {
+    FILE *f = fopen("/DSiBlox/server.txt", "rb");
+    if (!f) return;
+    size_t n = fread(savedIP, 1, sizeof savedIP - 1, f); savedIP[n] = 0; fclose(f);
+    for (char *c = savedIP; *c; c++) if (!(isdigit((unsigned char)*c) || *c == '.')) { *c = 0; break; }
+}
+static void cachePath(char *out, int n) {
+    char nm[48]; strncpy(nm, placeNm, 47); nm[47] = 0;
+    for (char *c = nm; *c; c++) if (*c == '/' || *c == '\\' || *c == ':') *c = '_';
+    snprintf(out, n, "/DSiBlox/net_%s", nm);
+}
+
+static void mpSet(const char *a, const char *b, int pct) {
+    strncpy(mpMsg, a, 63); mpMsg[63] = 0; strncpy(mpMsg2, b, 63); mpMsg2[63] = 0; mpPct = pct; mpDirty = 1;
+}
+static void mpLeave(void) {
+    netClose(); memset(rp, 0, sizeof rp);
+    free(placeBuf); placeBuf = NULL; placeSz = placeGot = 0;
+    mpStage = MP_OFF; mpFail = F_NONE; mpLost = 0;
+}
+static void mpStart(void) {
+    mpLeave();
+    mpTick = 0; discTries = 0; mpStage = MP_WIFI; mpFail = F_NONE;
+    mpSet("Starting Wi-Fi...", "", -1);
+}
+static void mpStartConnect(const char *ip) {     // used by ENTER IP
+    netClose();
+    strncpy(srvIP, ip, 23); srvIP[23] = 0; srvPort = NET_PORT; srvName[0] = 0;
+    mpTick = 0; mpStage = MP_CONNECT; mpFail = F_NONE;
+    mpSet("Connecting to server...", srvIP, -1);
+}
+static void mpSendState(float x, float y, float z, float yaw, int st) {
+    if (mpStage != MP_ON || outl > 700) return;
+    char b[96]; snprintf(b, sizeof b, "S %d %d %d %d %d", (int)(x / S * 10), (int)(y / S * 10), (int)(z / S * 10), (int)yaw, st);
+    netSendLine(b);
+}
+static void mpSendChat(const char *text) {
+    if (mpStage != MP_ON || !text[0]) return;
+    char b[96]; snprintf(b, sizeof b, "C %.60s", text);
+    netSendLine(b);
+}
+
+#if defined(HAVE_DSWIFI) || defined(HOST_TEST)
+// Call once per frame while mpStage != MP_OFF.  Advances: WIFI -> FIND -> CONNECT -> PLACE -> READY -> ON
+static void mpStep(void) {
+    mpTick++;
+    switch (mpStage) {
+    case MP_WIFI: {
+#ifdef HOST_TEST
+        mpStage = MP_FIND; mpTick = 0; mpSet("Looking for a server...", "", -1);
+#else
+        if (wifiUp && Wifi_AssocStatus() == ASSOCSTATUS_ASSOCIATED) { mpStage = MP_FIND; mpTick = 0; mpSet("Looking for a server...", "", -1); break; }
+        if (!wifiUp) {
+            if (mpTick == 1) { mpSet("Starting Wi-Fi...", "(this can take a few seconds)", -1); break; }
+            if (!Wifi_InitDefault(INIT_ONLY)) { mpFailTo(F_WIFI); break; }
+            wifiUp = 1; Wifi_AutoConnect(); wifiT0 = mpTick; break;
+        }
+        int a = Wifi_AssocStatus();
+        if (a == ASSOCSTATUS_DISCONNECTED && mpTick - wifiT0 > 60 * 3) { mpFailTo(F_WIFI); break; }
+        if (mpTick - wifiT0 > 60 * 25) { mpFailTo(F_WIFI); break; }
+        if (a == ASSOCSTATUS_SEARCHING) mpSet("Searching for your Wi-Fi...", "using the Wi-Fi saved in your DS", -1);
+        else if (a == ASSOCSTATUS_ASSOCIATING) mpSet("Connecting to Wi-Fi...", "", -1);
+        else if (a == ASSOCSTATUS_ACQUIRINGDHCP) mpSet("Getting an IP address...", "", -1);
+#endif
+        break;
+    }
+    case MP_FIND: {
+        if (mpTick == 1) {
+            sockU = socket(AF_INET, SOCK_DGRAM, 0);
+            if (sockU >= 0) setNB(sockU);
+            discTries = 0;
+        }
+        if (sockU >= 0 && (mpTick % 50) == 1 && discTries < 4) {
+            discTries++;
+            struct sockaddr_in sa; memset(&sa, 0, sizeof sa);
+            sa.sin_family = AF_INET; sa.sin_port = htons(DISC_PORT);
+#ifdef HOST_TEST
+            sa.sin_addr.s_addr = inet_addr("127.0.0.1");
+            sendto(sockU, "DSIBLOX?", 8, 0, (struct sockaddr *)&sa, sizeof sa);
+#else
+            sa.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+            sendto(sockU, "DSIBLOX?", 8, 0, (struct sockaddr *)&sa, sizeof sa);
+            struct in_addr gw, mask, d1, d2;
+            struct in_addr ip = Wifi_GetIPInfo(&gw, &mask, &d1, &d2);
+            if (mask.s_addr) {
+                sa.sin_addr.s_addr = ip.s_addr | ~mask.s_addr;
+                sendto(sockU, "DSIBLOX?", 8, 0, (struct sockaddr *)&sa, sizeof sa);
+            }
+#endif
+            char tries[40]; snprintf(tries, sizeof tries, "searching... (%d/4)", discTries);
+            mpSet("Looking for a server...", tries, -1);
+        }
+        if (sockU >= 0) {
+            char buf[160]; struct sockaddr_in from; socklen_t fl = sizeof from;
+            int n = (int)recvfrom(sockU, buf, sizeof buf - 1, 0, (struct sockaddr *)&from, &fl);
+            if (n > 8) {
+                buf[n] = 0;
+                if (!strncmp(buf, "DSIBLOX!", 8)) {
+                    char *p = buf + 8;
+                    srvPort = tint(&p); srvPlayers = tint(&p); srvMax = tint(&p);
+                    while (*p == ' ') p++;
+                    strncpy(srvName, p, 31); srvName[31] = 0;
+                    ipStr(from.sin_addr.s_addr, srvIP);
+                    closesocket(sockU); sockU = -1;
+                    mpStage = MP_CONNECT; mpTick = 0;
+                    mpSet("Server found!", srvName, -1);
+                    break;
+                }
+            }
+        }
+        if (mpTick > 50 * 4 + 40) {
+            if (sockU >= 0) { closesocket(sockU); sockU = -1; }
+            if (savedIP[0]) { strncpy(srvIP, savedIP, 23); srvIP[23] = 0; srvPort = NET_PORT; srvName[0] = 0; mpStage = MP_CONNECT; mpTick = 0; mpSet("Trying the last server...", srvIP, -1); }
+            else mpFailTo(F_NOSERVER);
+        }
+        break;
+    }
+    case MP_CONNECT: {
+        if (mpTick == 1) {
+            netClose();
+            sockT = socket(AF_INET, SOCK_STREAM, 0);
+            if (sockT < 0) { mpFailTo(F_CONNECT); break; }
+            setNB(sockT);
+            struct sockaddr_in sa; memset(&sa, 0, sizeof sa);
+            sa.sin_family = AF_INET; sa.sin_port = htons(srvPort); sa.sin_addr.s_addr = inet_addr(srvIP);
+            int r = connect(sockT, (struct sockaddr *)&sa, sizeof sa);
+            if (r < 0 && !wouldBlock(errno)) { mpFailTo(F_CONNECT); break; }
+            char hello[48]; snprintf(hello, sizeof hello, "HELLO %s 1", myName);
+            netSendLine(hello);
+            mpSet("Connecting to server...", srvIP, -1);
+        }
+        if (netFlush() < 0) { mpFailTo(F_CONNECT); break; }
+        if (netPump() < 0 && !welcomed) { if (mpStage == MP_CONNECT) mpFailTo(F_CONNECT); break; }
+        if (mpStage != MP_CONNECT) break;
+        if (welcomed && infoGot) {
+            strncpy(savedIP, srvIP, 23); savedIP[23] = 0; saveServerIP();
+            mpStage = MP_PLACE; mpTick = 0; placeAsked = 0; placeGot = 0;
+        } else if (mpTick > 60 * 9) mpFailTo(F_CONNECT);
+        break;
+    }
+    case MP_PLACE: {
+        if (!placeAsked) {
+            placeAsked = 1;
+            if (placeSz <= 0 || !strcmp(placeNm, "NONE")) { placeSz = 0; mpStage = MP_READY; break; }
+            if (placeSz > MAXREAD) { mpSet("Place is too big", "", -1); mpFailTo(F_PLACE); break; }
+            char path[96]; cachePath(path, sizeof path);
+            FILE *f = fopen(path, "rb");
+            if (f) {
+                fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
+                if (sz == placeSz) {
+                    free(placeBuf); placeBuf = (char *)malloc(placeSz + 1);
+                    if (placeBuf && (int)fread(placeBuf, 1, placeSz, f) == placeSz) { fclose(f); placeGot = placeSz; mpStage = MP_READY; break; }
+                }
+                fclose(f);
+            }
+            netSendLine("PLACE?");
+            mpSet("Downloading place...", placeNm, 0);
+        }
+        if (netFlush() < 0) { mpFailTo(F_PLACE); break; }
+        static int lastGot, stall;
+        if (mpTick == 1) { lastGot = 0; stall = 0; }
+        if (netPump() < 0 && placeGot < placeSz) { if (mpStage == MP_PLACE) mpFailTo(F_PLACE); break; }
+        if (mpStage != MP_PLACE) break;
+        if (placeSz > 0) {
+            char s[96]; snprintf(s, sizeof s, "%d / %d KB   %s", placeGot / 1024, placeSz / 1024, placeNm);
+            mpSet("Downloading place...", s, placeGot * 100 / placeSz);
+        }
+        if (placeGot != lastGot) { lastGot = placeGot; stall = 0; } else if (++stall > 60 * 15) { mpFailTo(F_PLACE); break; }
+        if (placeSz > 0 && placeGot >= placeSz) {
+            char path[96]; cachePath(path, sizeof path);
+            FILE *f = fopen(path, "wb"); if (f) { fwrite(placeBuf, 1, placeSz, f); fclose(f); }
+            mpStage = MP_READY;
+        }
+        break;
+    }
+    case MP_ON: {
+        if (netFlush() < 0 || netPump() < 0) {
+            netClose(); mpStage = MP_OFF; mpLost = 1; memset(rp, 0, sizeof rp);
+            chatAdd("*", "Lost connection to the server.");
+            break;
+        }
+        if (++pingT > 60 * 8) { pingT = 0; netSendLine("PING"); }
+        rpUpdate();
+        break;
+    }
+    default: break;
+    }
+}
+#else
+static void mpStep(void) {
+    if (mpStage == MP_WIFI || mpStage == MP_FIND || mpStage == MP_CONNECT) mpFailTo(F_NOLIB);
+}
+#endif
 
 
 // -------------------------------------------------------------- textures ----
@@ -606,6 +1213,9 @@ static void scanFiles(void) {
     }
 }
 
+static char loadTitle[64];
+static void loadProg(const char *step, int pct) { uiLoading(loadTitle, step, pct); subFlush(); }
+
 // ---- XML (.rbxlx / text .rbxl) parsing ------------------------------------
 static const char *findIn(const char *p, const char *end, const char *key) {
     const char *r = strstr(p, key);
@@ -635,6 +1245,7 @@ static int shapeOfClass(const char *cls, int *seat, int *spawn) {
 
 static void parseXml(const char *buf) {
     const char *p = buf;
+    size_t total = strlen(buf); int iter = 0;
     int stack[64], cont[64], d = 0;
     while (1) {
         const char *it = strstr(p, "<Item class=\"");
@@ -644,6 +1255,10 @@ static void parseXml(const char *buf) {
         const char *cls = it + 13;
         const char *pe = strstr(it, "</Properties>");
         if (!pe) break;
+        if ((++iter & 31) == 0) {
+            char m[40]; snprintf(m, sizeof m, "Building: %d parts %d scripts", nparts, nscripts);
+            loadProg(m, 12 + (int)((long long)(p - buf) * 80 / (long long)(total ? total : 1)));
+        }
         int idx = -1, seat, spawn;
         int pc = (d > 0 && d - 1 < 64) ? cont[d - 1] : 0, myc = pc;
         if (ISCLS("Model") || ISCLS("Folder")) {
@@ -725,6 +1340,20 @@ static void parseXml(const char *buf) {
     }
 }
 
+static void loadPlaceBuf(char *buf, long rd, long sz) {
+    if (sz > MAXREAD) addLog("File big: read first 1.5MB");
+    if (!strncmp(buf, "<roblox!", 8)) {
+        addLog("Binary .rbxl: not yet,");
+        addLog("save as .rbxlx in Studio.");
+        defaultWorld();
+    } else {
+        loadProg("Building the world...", 12);
+        parseXml(buf);
+        char m[32]; snprintf(m, 32, "%d parts %d scripts", nparts, nscripts); addLog(m);
+        if (nparts == 0) { addLog("No parts found"); defaultWorld(); }
+    }
+    (void)rd;
+}
 static void loadPlace(const char *name, int di) {
     char path[160];
     snprintf(path, sizeof path, "%s/%s", DIRS[di], name);
@@ -733,23 +1362,24 @@ static void loadPlace(const char *name, int di) {
     nparts = 0; nlog = 0; nemit = 0; nmodels = 1;
     spawnX = 0; spawnY = 5 * S; spawnZ = 0;
     setTime(14);
+    loadProg("Opening file...", 4);
     FILE *f = fopen(path, "rb");
     if (!f) { addLog("Cannot open file"); defaultWorld(); return; }
     fseek(f, 0, SEEK_END); long sz = ftell(f); fseek(f, 0, SEEK_SET);
-    long rd = sz > MAXREAD ? MAXREAD : sz;
-    char *buf = (char *)malloc(rd + 1);
+    long want = sz > MAXREAD ? MAXREAD : sz;
+    char *buf = (char *)malloc(want + 1);
     if (!buf) { fclose(f); addLog("Out of memory"); defaultWorld(); return; }
-    rd = fread(buf, 1, rd, f); buf[rd] = 0; fclose(f);
-    if (sz > MAXREAD) addLog("File big: read first 1.5MB");
-    if (!strncmp(buf, "<roblox!", 8)) {
-        addLog("Binary .rbxl: not yet,");
-        addLog("save as .rbxlx in Studio.");
-        defaultWorld();
-    } else {
-        parseXml(buf);
-        char m[32]; snprintf(m, 32, "%d parts %d scripts", nparts, nscripts); addLog(m);
-        if (nparts == 0) { addLog("No parts found"); defaultWorld(); }
+    long rd = 0;
+    while (rd < want) {
+        long chunk = want - rd > 65536 ? 65536 : want - rd;
+        long n = (long)fread(buf + rd, 1, chunk, f);
+        if (n <= 0) break;
+        rd += n;
+        char m[40]; snprintf(m, sizeof m, "Reading file: %ld / %ld KB", rd / 1024, want / 1024);
+        loadProg(m, 4 + (int)(rd * 8 / (want ? want : 1)));
     }
+    buf[rd] = 0; fclose(f);
+    loadPlaceBuf(buf, rd, sz);
     free(buf);
 }
 
@@ -1375,9 +2005,10 @@ static void boxM(float x0, float y0, float z0, float x1, float y1, float z1, u16
     if (mask & 4)  { glColor(shade(c, 10)); V(x0, y0, z0, 2, 2); V(x0, y1, z0, 2, 2); V(x1, y1, z0, 2, 2); V(x1, y0, z0, 2, 2); }
     if (mask & 8)  { glColor(shade(c, 11)); V(x1, y0, z0, 2, 2); V(x1, y1, z0, 2, 2); V(x1, y1, z1, 2, 2); V(x1, y0, z1, 2, 2); }
     if (mask & 16) { glColor(shade(c, 8));  V(x0, y0, z0, 2, 2); V(x0, y0, z1, 2, 2); V(x0, y1, z1, 2, 2); V(x0, y1, z0, 2, 2); }
+    if (mask & 32) { glColor(shade(c, 6));  V(x0, y0, z0, 2, 2); V(x1, y0, z0, 2, 2); V(x1, y0, z1, 2, 2); V(x0, y0, z1, 2, 2); }
     glEnd();
 }
-static void box(float x0, float y0, float z0, float x1, float y1, float z1, u16 c) { boxM(x0, y0, z0, x1, y1, z1, c, 31, -1, 0); }
+static void box(float x0, float y0, float z0, float x1, float y1, float z1, u16 c) { boxM(x0, y0, z0, x1, y1, z1, c, 63, -1, 0); }
 
 static float sg[9], cg[9], latY[5], latR[5];
 static void initTables(void) {
@@ -1449,39 +2080,72 @@ static void multRot(const float *r) {
 static void drawWorld(float cx, float cy, float cz) {
     int drawn = 0;
     glBindTexture(0, texStud);
-    for (int i = 0; i < nparts && drawn < maxDraw; i++) {
+    int budget = maxDraw - extraLoad; if (budget < 40) budget = 40;
+    float R = viewWin;                                   // how far we look (gl units; 4 per stud... 1 unit = 4 studs)
+    for (int pass = 0; pass < 3; pass++) {               // too many parts in range? shrink the radius a bit
+        int cnt = 0;
+        for (int i = 0; i < nparts; i++) {
+            Part *p = &parts[i];
+            if (!p->vis || p->hx == 0) continue;
+            if (fabsf(p->x - cx) > p->hx + R || fabsf(p->z - cz) > p->hz + R) continue;
+            cnt++;
+        }
+        if (cnt <= budget) break;
+        R *= 0.75f;
+    }
+    for (int i = 0; i < nparts && drawn < budget + 40; i++) {
         Part *p = &parts[i];
         if (!p->vis || p->hx == 0) continue;
-        if (fabsf(p->x - cx) > p->hx + viewWin || fabsf(p->z - cz) > p->hz + viewWin) continue;
+        if (fabsf(p->x - cx) > p->hx + R || fabsf(p->z - cz) > p->hz + R) continue;
         if (!p->rotated && p->shape == SH_BLOCK) {
-            float lx = fmaxf(p->x - p->hx, cx - viewWin), hx = fminf(p->x + p->hx, cx + viewWin);
-            float ly = fmaxf(p->y - p->hy, cy - viewWin), hy = fminf(p->y + p->hy, cy + viewWin);
-            float lz = fmaxf(p->z - p->hz, cz - viewWin), hz = fminf(p->z + p->hz, cz + viewWin);
-            if (lx >= hx || ly >= hy || lz >= hz) continue;
-            float ou = -1, ov = 0;
-            if (p->stud && cfg.studs) {
-                ou = fmodf(lx * 64.0f, 16.0f); if (ou < 0) ou += 16;
-                ov = fmodf(lz * 64.0f, 16.0f); if (ov < 0) ov += 16;
-            }
-            glPushMatrix();
-            glTranslatef((lx + hx) * 0.5f, (ly + hy) * 0.5f, (lz + hz) * 0.5f);
-            float ex = (hx - lx) * 0.5f, ey = (hy - ly) * 0.5f, ez = (hz - lz) * 0.5f;
-            boxM(-ex, -ey, -ez, ex, ey, ez, p->col, 31, ou, ov);
-            glPopMatrix(1);
-        } else {
-            float ex = p->rotated ? p->lhx : p->hx, ey = p->rotated ? p->lhy : p->hy, ez = p->rotated ? p->lhz : p->hz;
-            if (ex > 7.4f || ey > 7.4f || ez > 7.4f) continue;
-            glPushMatrix();
-            glTranslatef(p->x, p->y, p->z);
-            if (p->rotated) multRot(p->rot);
-            switch (p->shape) {
-                case SH_BALL: ballM(ex, ey, ez, p->col); break;
-                case SH_CYL: cylM(ex, ey, ez, p->col); break;
-                case SH_WEDGE: wedgeM(ex, ey, ez, p->col); break;
-                default: boxM(-ex, -ey, -ez, ex, ey, ez, p->col, 31, -1, 0);
-            }
-            glPopMatrix(1);
+            // big blocks (baseplates, walls) are cut into <=14 unit tiles: vertex coordinates must stay inside +-8
+            float x0 = fmaxf(p->x - p->hx, cx - R), x1 = fminf(p->x + p->hx, cx + R);
+            float z0 = fmaxf(p->z - p->hz, cz - R), z1 = fminf(p->z + p->hz, cz + R);
+            float ly = fmaxf(p->y - p->hy, cy - 7.5f), hy = fminf(p->y + p->hy, cy + 7.5f);
+            if (x0 >= x1 || z0 >= z1 || ly >= hy) continue;
+            int nx = (int)ceilf((x1 - x0) / 14.0f), nz = (int)ceilf((z1 - z0) / 14.0f);
+            if (nx < 1) nx = 1;
+            if (nz < 1) nz = 1;
+            if (nx > 3) nx = 3;
+            if (nz > 3) nz = 3;
+            int realTop = hy >= p->y + p->hy - 0.0001f;
+            for (int ix = 0; ix < nx; ix++)
+                for (int iz = 0; iz < nz; iz++) {
+                    float lx = x0 + (x1 - x0) * ix / nx, hx = x0 + (x1 - x0) * (ix + 1) / nx;
+                    float lz = z0 + (z1 - z0) * iz / nz, hz = z0 + (z1 - z0) * (iz + 1) / nz;
+                    int mask = 0;
+                    if (realTop) mask |= 1;
+                    if (hz >= p->z + p->hz - 0.0001f) mask |= 2;
+                    if (lz <= p->z - p->hz + 0.0001f) mask |= 4;
+                    if (hx >= p->x + p->hx - 0.0001f) mask |= 8;
+                    if (lx <= p->x - p->hx + 0.0001f) mask |= 16;
+                    if (ly <= p->y - p->hy + 0.0001f) mask |= 32;
+                    if (!mask) continue;
+                    float ou = -1, ov = 0;
+                    if (p->stud && cfg.studs) {
+                        ou = fmodf(lx * 64.0f, 16.0f); if (ou < 0) ou += 16;
+                        ov = fmodf(lz * 64.0f, 16.0f); if (ov < 0) ov += 16;
+                    }
+                    glPushMatrix();
+                    glTranslatef((lx + hx) * 0.5f, (ly + hy) * 0.5f, (lz + hz) * 0.5f);
+                    boxM(-(hx - lx) * 0.5f, -(hy - ly) * 0.5f, -(hz - lz) * 0.5f, (hx - lx) * 0.5f, (hy - ly) * 0.5f, (hz - lz) * 0.5f, p->col, mask, ou, ov);
+                    glPopMatrix(1);
+                    drawn++;
+                }
+            continue;
         }
+        float ex = p->rotated ? p->lhx : p->hx, ey = p->rotated ? p->lhy : p->hy, ez = p->rotated ? p->lhz : p->hz;
+        if (ex > 7.4f || ey > 7.4f || ez > 7.4f) continue;
+        glPushMatrix();
+        glTranslatef(p->x, p->y, p->z);
+        if (p->rotated) multRot(p->rot);
+        switch (p->shape) {
+            case SH_BALL: ballM(ex, ey, ez, p->col); break;
+            case SH_CYL: cylM(ex, ey, ez, p->col); break;
+            case SH_WEDGE: wedgeM(ex, ey, ez, p->col); break;
+            default: boxM(-ex, -ey, -ez, ex, ey, ez, p->col, 63, -1, 0);
+        }
+        glPopMatrix(1);
         drawn++;
     }
 }
@@ -1521,7 +2185,7 @@ static void drawCharacter(float x, float y, float z, float facing, const Pose *p
     glRotatef(facing, 0, 1, 0);
     box(-0.25f, 0.5f, -0.125f, 0.25f, 1.0f, 0.125f, limbCol[1]);                                  // torso
     box(-0.253f, 0.497f, -0.128f, 0.253f, 0.56f, 0.128f, shade(limbCol[1], 11));                       // belt shade
-    boxM(-0.15f, 1.0f, -0.15f, 0.15f, 1.24f, 0.15f, limbCol[0], 1 | 4 | 8 | 16, -1, 0);           // head, lower
+    boxM(-0.15f, 1.0f, -0.15f, 0.15f, 1.24f, 0.15f, limbCol[0], 1 | 4 | 8 | 16 | 32, -1, 0);           // head, lower
     box(-0.125f, 1.24f, -0.125f, 0.125f, 1.30f, 0.125f, limbCol[0]);                               // head, rounded top
     box(-0.04f, 1.30f, -0.04f, 0.04f, 1.335f, 0.04f, limbCol[0]);                                  // head stud
     limb(-0.125f, 0.5f, 0, ps->legL, limbCol[4], 0);
@@ -1531,6 +2195,22 @@ static void drawCharacter(float x, float y, float z, float facing, const Pose *p
     glBindTexture(0, 0);
     drawFace(limbCol[0]);
     glPopMatrix(1);
+}
+static void drawRemotes(void) {
+    for (int i = 0; i < MAXRP; i++) {
+        RemotePlayer *r = &rp[i];
+        if (!r->used || !r->fresh) continue;
+        float dx = r->x - px, dz = r->z - pz;
+        if (dx * dx + dz * dz > viewWin * viewWin) continue;
+        Pose ps; float sw = sinf(r->walk) * 48.0f * r->swing;
+        ps.legL = sw; ps.legR = -sw; ps.armL = -sw * 0.9f; ps.armR = sw * 0.9f; ps.spread = 3; ps.bob = fabsf(sinf(r->walk)) * 0.04f * r->swing;
+        if (r->st == 2) { ps.armL = ps.armR = -165; ps.legL = -12; ps.legR = 10; ps.spread = 22; }
+        else if (r->st == 3) { ps.armL = ps.armR = -25; ps.legL = 18; ps.legR = -14; ps.spread = 55; }
+        else if (r->st == 4) { ps.legL = ps.legR = -88; ps.armL = ps.armR = -22; ps.spread = 4; ps.bob = -0.02f; }
+        u16 save[6]; memcpy(save, limbCol, sizeof save); memcpy(limbCol, r->col, sizeof save);
+        drawCharacter(r->x, r->y, r->z, r->yaw, &ps);
+        memcpy(limbCol, save, sizeof save);
+    }
 }
 static void drawParticles(float yaw) {
     glBindTexture(0, 0);
@@ -1648,11 +2328,25 @@ static void drawIcon(float x, float y, float s, float rot, float z) {   // the r
     glPopMatrix(1);
 }
 
-static void drawGameHud(int paused, int fps) {
+static int projectTag(float x, float y, float z, float *sx, float *sy) {
+    float vx = x - camE[0], vy = y - camE[1], vz = z - camE[2];
+    float zc = vx * camF[0] + vy * camF[1] + vz * camF[2];
+    if (zc < 0.3f) return 0;
+    float k = 137.1f / zc;
+    *sx = 128 + (vx * camR[0] + vy * camR[1] + vz * camR[2]) * k;
+    *sy = 96 - (vx * camU[0] + vy * camU[1] + vz * camU[2]) * k;
+    return *sx > -30 && *sx < 286 && *sy > -10 && *sy < 200;
+}
+static void drawGameHud(int paused, int fps, int online) {
     hudBegin();
+    int nrem = online ? rpCount() : 0, rows = nstats + nrem;
     glPolyFmt(POLY_ALPHA(14) | POLY_CULL_NONE | POLY_ID(2));
-    hq(32, 4, 140, 30, RGB15(0, 0, 0));                 // health panel
-    hq(148, 4, 252, 20 + nstats * 10, RGB15(0, 0, 0));  // player list
+    hq(32, 4, 140, 30, RGB15(0, 0, 0));                         // health panel
+    hq(148, 4, 252, 20 + rows * 10, RGB15(0, 0, 0));            // player list
+    int crow = 0; ChatMsg *show[5];
+    for (int m = nchat - 1; m >= 0 && crow < 5; m--)
+        if (chatLog[m].age < 700 || chatOpen) show[crow++] = &chatLog[m];
+    if (crow) hq(4, 44, 232, 48 + crow * 10, RGB15(0, 0, 0));   // chat window
     glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(3));
     hudLogoBW(16, 16, 12);
     hudTextS(36, 7, "Health", RGB15(31, 31, 31), RGB15(1, 1, 1), 1);
@@ -1660,12 +2354,32 @@ static void drawGameHud(int paused, int fps) {
     int hp = (int)plHealth; if (hp < 0) hp = 0; if (hp > 100) hp = 100;
     u16 hc = hp > 60 ? RGB15(8, 26, 8) : hp > 30 ? RGB15(30, 26, 5) : RGB15(29, 7, 6);
     hq(37, 19, 37 + hp * 98 / 100.0f, 25, hc);
-    hudTextS(152, 9, "Player", RGB15(31, 31, 31), RGB15(1, 1, 1), 1);
-    for (int i = 0; i < nstats; i++) {
-        hudTextS(152, 21 + i * 10, stats[i].name, RGB15(24, 28, 31), RGB15(1, 1, 1), 1);
-        hudTextS(248 - strlen(stats[i].val) * 8, 21 + i * 10, stats[i].val, RGB15(31, 27, 8), RGB15(1, 1, 1), 1);
+    hudTextS(152, 9, online ? myName : "Player", online ? RGB15(31, 28, 8) : RGB15(31, 31, 31), RGB15(1, 1, 1), 1);
+    int ry = 21;
+    for (int i = 0; i < nstats; i++, ry += 10) {
+        hudTextS(152, ry, stats[i].name, RGB15(24, 28, 31), RGB15(1, 1, 1), 1);
+        hudTextS(248 - strlen(stats[i].val) * 8, ry, stats[i].val, RGB15(31, 27, 8), RGB15(1, 1, 1), 1);
     }
+    for (int i = 0; i < MAXRP; i++)
+        if (online && rp[i].used) { hudTextS(152, ry, rp[i].name, RGB15(31, 31, 31), RGB15(1, 1, 1), 1); ry += 10; }
     if (cfg.fps) { char b[16]; snprintf(b, sizeof b, "FPS %d", fps); hudTextS(36, 34, b, RGB15(28, 31, 12), RGB15(1, 1, 1), 1); }
+    for (int k = crow - 1, y = 48; k >= 0; k--, y += 10) {          // oldest of the shown messages first
+        ChatMsg *c = show[k];
+        char ln[40];
+        if (c->who[0] == '*') { strncpy(ln, c->text, 29); ln[29] = 0; hudTextS(8, y, ln, RGB15(31, 24, 8), RGB15(1, 1, 1), 1); }
+        else {
+            snprintf(ln, sizeof ln, "%s:", c->who);
+            hudTextS(8, y, ln, RGB15(12, 26, 31), RGB15(1, 1, 1), 1);
+            int off = ((int)strlen(c->who) + 2) * 8, room = (232 - 8 - off) / 8;
+            char tx[40]; strncpy(tx, c->text, room > 0 && room < 39 ? room : 20); tx[room > 0 && room < 39 ? room : 20] = 0;
+            hudTextS(8 + off, y, tx, RGB15(31, 31, 31), RGB15(1, 1, 1), 1);
+        }
+    }
+    if (online)                                                      // name tags above other players
+        for (int i = 0; i < MAXRP; i++) {
+            RemotePlayer *r = &rp[i]; float sx, sy;
+            if (r->used && r->fresh && projectTag(r->x, r->y + 1.5f, r->z, &sx, &sy)) hudTextC(sx, sy - 6, r->name, RGB15(31, 31, 31), RGB15(1, 1, 1), 1);
+        }
     if (msgTimer > 0) {
         glPolyFmt(POLY_ALPHA(12) | POLY_CULL_NONE | POLY_ID(4));
         if (msgKind == 1) hq(20, 70, 236, 120, RGB15(0, 0, 0)); else hq(0, 172, 256, 192, RGB15(0, 0, 0));
@@ -1700,6 +2414,9 @@ static void drawGameHud(int paused, int fps) {
 #define JUMP  (50.0f * S / 60.0f)
 #define STEP  0.30f                       // max auto-climb (1.2 studs)
 #define TERM  0.5f
+#ifndef AIR_STEP
+#define AIR_STEP 0.03f                    // in the air you can only enter what your feet are already above
+#endif
 
 static float hvx, hvz;                    // smoothed horizontal velocity
 static int   onGround, landT;
@@ -1738,7 +2455,7 @@ static float supportAt(float x, float z, float limit) {
     return best;
 }
 // does the body (from y+STEP up to y+PH) run into anything?  low ledges are climbable, not walls
-static int blocked(float x, float y, float z) {
+static int blockedS(float x, float y, float z, float step) {
     for (int k = 0; k < nnear; k++) {
         const Part *p = &parts[nearIdx[k]];
         if (!overFoot(p, x, z)) continue;
@@ -1749,9 +2466,27 @@ static int blocked(float x, float y, float z) {
             t2 = wedgeTopAt(p, x - PW, z + PW); if (t2 > top) top = t2;
             t2 = wedgeTopAt(p, x + PW, z + PW); if (t2 > top) top = t2;
         }
-        if (top > y + STEP && p->y - p->hy < y + PH) return 1;
+        if (top > y + step && p->y - p->hy < y + PH) return 1;
     }
     return 0;
+}
+static int blocked(float x, float y, float z) { return blockedS(x, y, z, STEP); }
+// if the feet ended up inside something shallow (old bug, spawn, teleport), lift onto its top
+static void ejectFromParts(void) {
+    float best = -1e9f;
+    for (int k = 0; k < nnear; k++) {
+        const Part *p = &parts[nearIdx[k]];
+        if (!overFoot(p, px, pz)) continue;
+        float top = p->y + p->hy;
+        if (isRamp(p)) {
+            top = wedgeTopAt(p, px - PW, pz - PW);
+            float t2 = wedgeTopAt(p, px + PW, pz - PW); if (t2 > top) top = t2;
+            t2 = wedgeTopAt(p, px - PW, pz + PW); if (t2 > top) top = t2;
+            t2 = wedgeTopAt(p, px + PW, pz + PW); if (t2 > top) top = t2;
+        }
+        if (top > py + STEP && p->y - p->hy < py - 0.001f && top > best) best = top;
+    }
+    if (best > -1e8f && best - py <= 1.0f) { py = best; vy = 0; onGround = 1; }
 }
 // one frame of walking / jumping / falling.  (mx,mz) = unit direction or 0
 static void playerStep(float mx, float mz, float spd, int wantJump, float jumpPow) {
@@ -1759,9 +2494,13 @@ static void playerStep(float mx, float mz, float spd, int wantJump, float jumpPo
     hvx += (mx * spd - hvx) * k; hvz += (mz * spd - hvz) * k;
     if (fabsf(hvx) < 0.0004f) hvx = 0;
     if (fabsf(hvz) < 0.0004f) hvz = 0;
+#ifndef NO_EJECT
+    if (blocked(px, py, pz)) ejectFromParts();
+#endif
     int emb = blocked(px, py, pz);
-    if (hvx != 0) { if (emb || !blocked(px + hvx, py, pz)) px += hvx; else hvx = 0; }
-    if (hvz != 0) { if (emb || !blocked(px, py, pz + hvz)) pz += hvz; else hvz = 0; }
+    float st = onGround ? STEP : AIR_STEP;
+    if (hvx != 0) { if (emb || !blockedS(px + hvx, py, pz, st)) px += hvx; else hvx = 0; }
+    if (hvz != 0) { if (emb || !blockedS(px, py, pz + hvz, st)) pz += hvz; else hvz = 0; }
 
     if (onGround) {
         float h = supportAt(px, pz, py + STEP);
@@ -1775,7 +2514,7 @@ static void playerStep(float mx, float mz, float spd, int wantJump, float jumpPo
         vy -= GRAV; if (vy < -TERM) vy = -TERM;
         float ny = py + vy;
         if (vy > 0) {
-            if (blocked(px, ny, pz)) vy = 0; else py = ny;
+            if (blockedS(px, ny, pz, AIR_STEP)) vy = 0; else py = ny;
         } else {
             float h = supportAt(px, pz, py + 0.02f);
             if (h > -1e8f && ny <= h) { if (vy < -0.12f) landT = 8; py = h; vy = 0; onGround = 1; }
@@ -1843,6 +2582,19 @@ static void subFlush(void) { dmaCopy(sbuf, sfb, sizeof sbuf); subDirty = 0; }
 static int inRect(int x, int y, int rx, int ry, int rw, int rh) { return x >= rx && x < rx + rw && y >= ry && y < ry + rh; }
 static float lerp(float a, float b, float t) { return a + (b - a) * t; }
 
+static void renderLoadingTop(const char *name) {
+    render3dBase();
+    hudBegin(); glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(1));
+    hudGrad(0, 192, RGB15(2, 5, 16), RGB15(8, 16, 26), -7.99f);
+    glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(3));
+    hudLogoBW(128, 62, 30);
+    hudTextC(128, 108, "LOADING", RGB15(31, 31, 31), RGB15(1, 2, 6), 3);
+    char nm[32]; strncpy(nm, name, 28); nm[28] = 0;
+    char *dot = strrchr(nm, '.'); if (dot && dot != nm) *dot = 0;
+    hudTextC(128, 146, nm, RGB15(24, 28, 31), RGB15(1, 2, 6), 1);
+    glFlush(0); swiWaitForVBlank();
+}
+
 int main(void) {
     videoSetMode(MODE_0_3D);
     videoSetModeSub(MODE_5_2D);
@@ -1862,7 +2614,13 @@ int main(void) {
     cpuStartTiming(0);
 
     int fatOk = fatInitDefault();
-    if (fatOk) { loadCfg(); applyCfg(); scanFiles(); }
+    if (fatOk) { loadCfg(); applyCfg(); scanFiles(); loadServerIP(); }
+    kbBuild();
+#ifdef HAVE_DSWIFI
+    { int nl = PersonalData->nameLen, k = 0; if (nl > 12) nl = 12;
+      for (int i = 0; i < nl; i++) { int c = PersonalData->name[i]; if (c > 32 && c < 127) myName[k++] = (char)c; }
+      myName[k] = 0; if (!k) strcpy(myName, "Player"); }
+#endif
 
     int state = 0, sel = 0, frame = 0, mframe = 0, menuDirty = 1;
     float yaw = 0, pitch = 0.5f, facing = 0, walk = 0, scroll = 0, spin = 0, dist = 2.2f, swingAmp = 0, tfacing = 0;
@@ -1870,12 +2628,15 @@ int main(void) {
     u32 lastTick = 0;
     int lastTx = 0, lastTy = 0, blink = -1, dragging = 0, zoomDrag = 0, lastZoomI = -1, menuDrag = 0, menuTy = 0, lastLog = -1, lastHp = -1;
     Pose pose = {0, 0, 0, 0, 0, 0};
+    int mpScreen = 0, ipLen = 0, kbShift = 0, kbHot = 0, kbHotT = 0, chatLen = 0, mpLaunch = 0, lastSeq = -1;
+    char ipBuf[24] = "", chatBuf[64] = "";
     touchPosition t;
 
     while (1) {
         scanKeys();
         fpsFrames++;
-        { u32 nowT = cpuGetTiming(); if (nowT - lastTick >= 32728) { fps = fpsFrames; fpsFrames = 0; lastTick = nowT; } }
+        { u32 nowT = cpuGetTiming(), el = nowT - lastTick;
+          if (el >= BUS_CLOCK / 2) { fps = (int)(((unsigned long long)fpsFrames * BUS_CLOCK + el / 2) / el); fpsFrames = 0; lastTick = nowT; } }
         int down = keysDown(), held = keysHeld(), rep = keysDownRepeat();
         touchRead(&t);
 
@@ -1910,7 +2671,10 @@ int main(void) {
             if (rep & KEY_UP)   { sel = (sel + n - 1) % n; menuDirty = 1; }
             if (rep & KEY_DOWN) { sel = (sel + 1) % n; menuDirty = 1; }
             if (down & KEY_SELECT && fatOk) { scanFiles(); n = nfiles + 1; if (sel >= n) sel = 0; menuDirty = 1; }
-            int play = down & KEY_A;
+            int startMP = 0;
+            if ((down & KEY_TOUCH) && inRect(t.px, t.py, 150, 3, 102, 18)) startMP = 1;
+            if (startMP || (down & KEY_Y)) { mpStart(); mpScreen = 0; mpDirty = 1; kbHotT = 0; state = 3; continue; }
+            int play = (down & KEY_A) || mpLaunch;
             if (down & KEY_TOUCH) { menuDrag = 0; menuTy = t.py; }
             if ((held & KEY_TOUCH) && !menuDrag && abs(t.py - menuTy) > 18) {
                 if (t.py < menuTy) sel = (sel + 1) % n; else sel = (sel + n - 1) % n;
@@ -1928,18 +2692,36 @@ int main(void) {
             }
             if (held & KEY_TOUCH) { lastTx = t.px; lastTy = t.py; }
             if (play) {
-                sGrad(0, 0, 256, 192, 238, 245, 252, 188, 211, 238);
-                sTextC(128, 90, "Loading...", C16(30, 80, 160), WHITE16, 2);
-                subFlush();
+                const char *ttl = mpLaunch ? (placeSz > 0 ? placeNm : "Demo World") : entryName(sel);
+                strncpy(loadTitle, ttl, 63); loadTitle[63] = 0;
+                renderLoadingTop(ttl);
+                loadProg("Starting...", 2);
                 nparts = 0; nlog = 0;
-                if (sel == 0) { strcpy(placeName, "Demo World"); freeScripts(); defaultWorld(); addLog("Demo world loaded"); }
-                else loadPlace(files[sel - 1], fdir[sel - 1]);
+                if (mpLaunch) {
+                    if (placeBuf && placeSz > 0) {
+                        placeBuf[placeSz] = 0;
+                        strncpy(placeName, placeNm, 63); placeName[63] = 0;
+                        freeScripts(); nemit = 0; nmodels = 1; spawnX = 0; spawnY = 5 * S; spawnZ = 0; setTime(14);
+                        loadPlaceBuf(placeBuf, placeSz, placeSz);
+                    } else { strcpy(placeName, "Demo World"); freeScripts(); defaultWorld(); addLog("Demo world loaded"); }
+                    free(placeBuf); placeBuf = NULL; placeSz = 0; placeGot = 0;
+                } else if (sel == 0) {
+                    strcpy(placeName, "Demo World"); loadProg("Building the world...", 40);
+                    freeScripts(); defaultWorld(); addLog("Demo world loaded");
+                } else loadPlace(files[sel - 1], fdir[sel - 1]);
+                { char sm[40]; snprintf(sm, sizeof sm, "Starting scripts (%d)...", nscripts); loadProg(sm, 95); }
                 luaStart();
+                loadProg("Ready!", 100);
                 px = spawnX; py = spawnY; pz = spawnZ; vy = 0; yaw = 0; pitch = 0.5f; dist = 2.2f;
                 plHealth = 100; plWalk = 16; plJump = 50; needRespawn = 0; sitting = 0; seatCool = 0; nstats = 0; jumpReq = 0;
                 memcpy(limbCol, LIMB_DEFAULT, sizeof limbCol);
                 msgTimer = 0; memset(pts, 0, sizeof pts);
                 lastLog = -1; state = 2; frame = 0; swingAmp = 0; landT = 0; onGround = 0; hvx = hvz = 0; menuOpen = 0; wasMenu = 0;
+                if (mpLaunch) {
+                    mpLaunch = 0; mpStage = MP_ON; pingT = 0;
+                    char wm[48]; snprintf(wm, sizeof wm, "Connected to %.28s", srvName); chatAdd("*", wm);
+                } else nchat = 0;
+                chatOpen = 0; chatLen = 0; chatBuf[0] = 0; extraLoad = 0; lastSeq = -1;
                 continue;
             }
             if (menuDirty) { uiMenu(sel, n); subDirty = 1; menuDirty = 0; }
@@ -1975,14 +2757,76 @@ int main(void) {
             char *dot = strrchr(nm, '.'); if (dot && sel > 0) *dot = 0;
             hudTextC(128, 156, nm, RGB15(31, 31, 31), RGB15(1, 2, 6), strlen(nm) > 14 ? 1 : 2);
             hudTextC(128, 176, sel == 0 ? "Built-in sample" : "Press A or tap PLAY", RGB15(24, 28, 31), RGB15(1, 2, 6), 1);
+        } else if (state == 3) {                           // ================= multiplayer connect
+            int click = down & KEY_TOUCH;
+            if (mpScreen == 2) {                           // typing the server IP
+                if (click) {
+                    if (inRect(t.px, t.py, 196, 3, 56, 18)) { mpScreen = 1; mpDirty = 1; }
+                    else {
+                        int c = kbAt(t.px, t.py, 0);
+                        if (c) {
+                            kbHot = c; kbHotT = 6; mpDirty = 1;
+                            if (c == 8) { if (ipLen) ipBuf[--ipLen] = 0; }
+                            else if (c == 13) { if (ipLen >= 7) { strncpy(savedIP, ipBuf, 23); savedIP[23] = 0; mpStartConnect(savedIP); mpScreen = 0; } }
+                            else if (((c >= '0' && c <= '9') || c == '.') && ipLen < 15) { ipBuf[ipLen++] = (char)c; ipBuf[ipLen] = 0; }
+                        }
+                    }
+                }
+                if (down & KEY_B) { mpScreen = 1; mpDirty = 1; }
+            } else {
+                if (mpStage != MP_FAIL && mpStage != MP_READY) mpStep();
+                if (mpStage == MP_FAIL && mpScreen == 0) { mpScreen = 1; mpDirty = 1; }
+                if (click) {
+                    if (mpScreen == 0 && inRect(t.px, t.py, 88, 160, 80, 26)) { mpLeave(); state = 1; menuDirty = 1; continue; }
+                    if (mpScreen == 1) {
+                        if (inRect(t.px, t.py, 4, 164, 78, 24)) { mpStart(); mpScreen = 0; mpDirty = 1; }
+                        else if ((mpFail == F_NOSERVER || mpFail == F_CONNECT) && inRect(t.px, t.py, 89, 164, 78, 24)) {
+                            strncpy(ipBuf, savedIP, 23); ipBuf[23] = 0; ipLen = (int)strlen(ipBuf); mpScreen = 2; mpDirty = 1;
+                        } else if (inRect(t.px, t.py, 174, 164, 78, 24)) { mpLeave(); state = 1; menuDirty = 1; continue; }
+                    }
+                }
+                if (down & KEY_B) { mpLeave(); state = 1; menuDirty = 1; continue; }
+                if (mpStage == MP_READY) { mpLaunch = 1; state = 1; continue; }
+            }
+            if (kbHotT > 0) { kbHotT--; mpDirty = 1; }
+            if ((mpDirty && (frame % 3) == 0) || (mpScreen == 0 && (frame % 6) == 0) || (mpScreen == 2 && (frame % 20) == 0)) {
+                if (mpScreen == 2) uiIPEntry(ipBuf, kbHotT > 0 ? kbHot : 0, (frame / 20) & 1);
+                else if (mpScreen == 1) uiMPFail(mpFail, srvIP[0] ? srvIP : savedIP);
+                else uiMPProgress(mpMsg, mpMsg2, mpPct, frame);
+                subDirty = 1; mpDirty = 0;
+            }
+            render3dBase();
+            hudBegin(); glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(1));
+            hudGrad(0, 192, RGB15(2, 5, 16), RGB15(8, 16, 26), -7.99f);
+            glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(3));
+            hudLogoBW(128, 58, 28);
+            hudTextC(128, 100, "MULTIPLAYER", RGB15(31, 31, 31), RGB15(1, 2, 6), 2);
+            hudTextC(128, 134, mpScreen == 1 ? "Not connected" : mpMsg, RGB15(24, 28, 31), RGB15(1, 2, 6), 1);
+            if (mpScreen != 1) hudTextC(128, 148, mpMsg2, RGB15(18, 24, 30), RGB15(1, 2, 6), 1);
         } else {                                           // ================= game
-            int uiChanged = 0;
-            if (down & KEY_START) { menuOpen = !menuOpen; uiChanged = 1; if (!menuOpen) saveCfg(); }
-            if (menuOpen && (down & KEY_B)) { menuOpen = 0; uiChanged = 1; saveCfg(); }
-            if (down & KEY_TOUCH) {
+            int uiChanged = 0, consumed = 0;
+            if (down & KEY_START) { if (chatOpen) chatOpen = 0; else { menuOpen = !menuOpen; if (!menuOpen) saveCfg(); } uiChanged = 1; }
+            if ((down & KEY_B) && menuOpen) { menuOpen = 0; uiChanged = 1; saveCfg(); }
+            else if ((down & KEY_B) && chatOpen) { chatOpen = 0; uiChanged = 1; }
+            if (menuOpen) chatOpen = 0;
+            if (chatOpen && (down & KEY_TOUCH)) {          // the on-screen keyboard
+                consumed = 1; uiChanged = 1;
+                if (t.py < 15) chatOpen = 0;
+                else {
+                    int c = kbAt(t.px, t.py, kbShift);
+                    if (c) {
+                        kbHot = c; kbHotT = 6;
+                        if (c == 1) kbShift = !kbShift;
+                        else if (c == 8) { if (chatLen) chatBuf[--chatLen] = 0; }
+                        else if (c == 13) { if (chatLen) { mpSendChat(chatBuf); chatLen = 0; chatBuf[0] = 0; } }
+                        else if (chatLen < 60) { chatBuf[chatLen++] = (char)c; chatBuf[chatLen] = 0; kbShift = 0; }
+                    }
+                }
+            }
+            if ((down & KEY_TOUCH) && !consumed) {
                 lastTx = t.px; lastTy = t.py; uiChanged = 1;
                 if (menuOpen) {
-                    if (inRect(t.px, t.py, 4, 4, 78, 26)) { menuOpen = 0; saveCfg(); luaStop(); freeScripts(); state = 1; menuDirty = 1; continue; }
+                    if (inRect(t.px, t.py, 4, 4, 78, 26)) { menuOpen = 0; chatOpen = 0; saveCfg(); mpLeave(); luaStop(); freeScripts(); state = 1; menuDirty = 1; continue; }
                     if (inRect(t.px, t.py, 89, 4, 78, 26)) { needRespawn = 1; menuOpen = 0; saveCfg(); }
                     if (inRect(t.px, t.py, 174, 4, 78, 26)) { menuOpen = 0; saveCfg(); }
                     int row = (t.py - 48) / 16;
@@ -1997,8 +2841,9 @@ int main(void) {
                     dragging = !zoomDrag && inRect(t.px, t.py, 6, 44, 244, 56);
                     if (inRect(t.px, t.py, 6, 162, 58, 26)) menuOpen = 1;
                     if (inRect(t.px, t.py, 68, 162, 80, 26)) needRespawn = 1;
-                    if (inRect(t.px, t.py, 152, 162, 46, 26)) { dist += 0.4f; if (dist > 5) dist = 5; }
-                    if (inRect(t.px, t.py, 202, 162, 48, 26)) { dist -= 0.4f; if (dist < 1.2f) dist = 1.2f; }
+                    if (inRect(t.px, t.py, 152, 162, 98, 26)) {
+                        if (mpStage == MP_ON) { chatOpen = 1; kbShift = 0; } else addLog("Chat needs Multiplayer");
+                    }
                 }
             }
             if (menuOpen && (held & KEY_TOUCH) && sliderRow >= 0) {
@@ -2079,10 +2924,30 @@ int main(void) {
                 pose.spread = lerp(pose.spread, tSpread, k); pose.bob = lerp(pose.bob, tBob, 0.4f);
             }
 
+            if (mpStage == MP_ON) {
+                mpStep();
+                if ((frame % 6) == 0) { int st = sitting ? 4 : !onGround ? (vy > 0 ? 2 : 3) : (ml > 0 ? 1 : 0); mpSendState(px, py, pz, facing, st); }
+            }
+            if (mpLost) { mpLost = 0; addLog("Lost server connection"); chatOpen = 0; }
+            for (int i = 0; i < nchat; i++) if (chatLog[i].age < 20000) chatLog[i].age++;
+            extraLoad = (mpStage == MP_ON) ? 16 * rpCount() : 0;
+
             // ---- render ----
             float cx = px + sy * cosf(pitch) * dist;
             float cyy = py + 0.8f + sinf(pitch) * dist;
             float cz = pz + cy * cosf(pitch) * dist;
+            {   // camera basis, used to put name tags above other players
+                float fx = px - cx, fy = py + 0.7f - cyy, fz = pz - cz, fl = sqrtf(fx * fx + fy * fy + fz * fz);
+                if (fl < 0.001f) fl = 1;
+                camF[0] = fx / fl; camF[1] = fy / fl; camF[2] = fz / fl;
+                float rx = -camF[2], rz = camF[0], rl = sqrtf(rx * rx + rz * rz);
+                if (rl < 0.001f) rl = 1;
+                camR[0] = rx / rl; camR[1] = 0; camR[2] = rz / rl;
+                camU[0] = camR[1] * camF[2] - camR[2] * camF[1];
+                camU[1] = camR[2] * camF[0] - camR[0] * camF[2];
+                camU[2] = camR[0] * camF[1] - camR[1] * camF[0];
+                camE[0] = cx; camE[1] = cyy; camE[2] = cz;
+            }
             render3dBase();
             gluLookAt(cx, cyy, cz, px, py + 0.7f, pz, 0, 1, 0);
             drawWorld(px, py, pz);
@@ -2096,16 +2961,25 @@ int main(void) {
                 glPolyFmt(POLY_ALPHA(31) | POLY_CULL_NONE | POLY_ID(1));
             }
             drawCharacter(px, py, pz, facing, &pose);
+            if (mpStage == MP_ON) drawRemotes();
             if (cfg.particles) drawParticles(yaw);
-            drawGameHud(menuOpen, fps);
+            drawGameHud(menuOpen, fps, mpStage == MP_ON);
 
             int zi = (int)(dist * 10);
-            if (menuOpen) {
-                if (uiChanged || !wasMenu) { uiPause(); subDirty = 1; }
-            } else if (wasMenu || (frame % 20) == 0 || nlog != lastLog || (int)plHealth != lastHp || zi != lastZoomI || (down & KEY_TOUCH)) {
-                uiGame(nlog, dist); subDirty = 1; lastLog = nlog; lastHp = (int)plHealth; lastZoomI = zi;
+            int online = (mpStage == MP_ON) ? rpCount() + 1 : -1;
+            int mode = menuOpen ? 1 : chatOpen ? 2 : 0;
+            if (mode == 1) {
+                if (uiChanged || wasMenu != 1) { uiPause(); subDirty = 1; }
+            } else if (mode == 2) {
+                if (kbHotT > 0) { kbHotT--; uiChanged = 1; }
+                if (uiChanged || wasMenu != 2 || chatSeq != lastSeq || (frame % 20) == 0) {
+                    uiChat(chatBuf, kbShift, kbHotT > 0 ? kbHot : 0, (frame / 20) & 1, srvName, online > 0 ? online : 1);
+                    subDirty = 1; lastSeq = chatSeq;
+                }
+            } else if (wasMenu != 0 || (frame % 20) == 0 || nlog != lastLog || (int)plHealth != lastHp || zi != lastZoomI || (down & KEY_TOUCH)) {
+                uiGame(nlog, dist, online); subDirty = 1; lastLog = nlog; lastHp = (int)plHealth; lastZoomI = zi;
             }
-            wasMenu = menuOpen;
+            wasMenu = mode;
         }
 
         glFlush(0);
