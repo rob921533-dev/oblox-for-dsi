@@ -8,8 +8,11 @@ jobs:
     container: devkitpro/devkitarm:latest
     steps:
       - uses: actions/checkout@v4
-      - name: Install NDS libraries
-        run: dkp-pacman -Sy --noconfirm nds-dev || true
+      - name: Install NDS libraries (including Wi-Fi for multiplayer)
+        run: |
+          dkp-pacman -Sy --noconfirm nds-dev || true
+          dkp-pacman -S --noconfirm dswifi || true
+          ls /opt/devkitpro/libnds/lib | grep -i wifi || echo "NOTE: no dswifi library found, multiplayer will be disabled"
       - name: Get Lua scripting engine
         run: |
           (curl -fsSL https://github.com/lua/lua/archive/refs/tags/v5.4.7.tar.gz || wget -qO- https://github.com/lua/lua/archive/refs/tags/v5.4.7.tar.gz) | tar xz
@@ -20,5 +23,5 @@ jobs:
         run: make
       - uses: actions/upload-artifact@v4
         with:
-          name: roroblox-nds
-          path: roroblox.nds
+          name: dsiblox-nds
+          path: dsiblox.nds
